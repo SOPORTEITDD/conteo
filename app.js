@@ -3,7 +3,7 @@
  */
 'use strict';
 
-const VERSION_APP = '1.2';
+const VERSION_APP = '1.3';
 const $ = (id) => document.getElementById(id);
 const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -460,7 +460,7 @@ function pintarResultados(res, barraVincular) {
   const cont = $('resultados'); cont.innerHTML = '';
   res.forEach((p) => {
     const b = document.createElement('button'); b.type = 'button'; b.className = 'item';
-    b.innerHTML = `<b>${esc(p.cod)}</b> — ${esc(p.desc)}`;
+    b.innerHTML = `<span class="codigo">${esc(p.cod)}</span><span class="desc">${esc(p.desc)}</span>`;
     b.onclick = async () => {
       if (barraVincular) {
         if (!await confirmar('Vincular código', `El código de barras <b>${esc(barraVincular)}</b> quedará vinculado a:<br><br><b>${esc(p.cod)}</b> — ${esc(p.desc)}<br><br>La próxima vez se reconoce solo, en todos los celulares.`, 'Vincular', 'Cancelar')) return;
@@ -665,7 +665,8 @@ function pintarConteo() {
   lista.forEach((a) => {
     const d = document.createElement('div'); d.className = 'item tocable'; d.onclick = () => corregir(a);
     const etq = a.tipo === 'AVERIA' ? '<span class="etq rojo">AVERÍA</span> ' : a.tipo === 'MUESTRA' ? '<span class="etq nar">MUESTRA</span> ' : '';
-    d.innerHTML = `<div class="crece">${etq}${a.ronda > 1 ? '<span class="etq verde">R' + a.ronda + '</span> ' : ''}<b>${esc(a.cod)}</b> ${esc(a.desc)}${mapa.get(claveCod(a.cod))?.via === 'sap' || mapa.get(claveCod(a.cod))?.via === 'vinculo' ? '' : ' <span class="etq rojo">NO SAP</span>'}<div class="mini">${esc(a.quien)}</div></div><div class="cant">${fmt(a.cant)}</div>`;
+    const noSap = mapa.get(claveCod(a.cod))?.via === 'sap' || mapa.get(claveCod(a.cod))?.via === 'vinculo' ? '' : ' <span class="etq rojo">NO SAP</span>';
+    d.innerHTML = `<div class="crece"><span class="codigo">${esc(a.cod)}</span>${etq}${a.ronda > 1 ? '<span class="etq verde">R' + a.ronda + '</span> ' : ''}${noSap}<span class="desc">${esc(a.desc)}</span><div class="mini">${esc(a.quien)}</div></div><div class="cant">${fmt(a.cant)}</div>`;
     c.appendChild(d);
   });
   $('aquiTot').textContent = lista.length ? lista.length + (lista.length === 1 ? ' producto' : ' productos') : '';
@@ -682,7 +683,7 @@ function pintarLecturas() {
     const d = document.createElement('div'); d.className = 'item' + (r.anulado ? ' anulado' : '');
     const est = r.anulado ? 'anulada' : r.enviado ? '✔ enviada' : '⏳ por enviar';
     const etq = r.tipo === 'AVERIA' ? '<span class="etq rojo">AVERÍA</span> ' : r.tipo === 'MUESTRA' ? '<span class="etq nar">MUESTRA</span> ' : '';
-    d.innerHTML = `<div class="crece"><span class="etq">${esc(r.ubic)}</span> ${etq}<b>${esc(r.cod)}</b> ${esc(r.desc)}<div class="mini">${esc(r.fh.slice(11, 16))} · ${est}${r.com ? ' · ' + esc(r.com) : ''}</div></div><div class="cant">${fmt(r.cant)}</div>`;
+    d.innerHTML = `<div class="crece"><span class="codigo">${esc(r.cod)}</span><span class="etq">${esc(r.ubic)}</span> ${etq}<span class="desc">${esc(r.desc)}</span><div class="mini">${esc(r.fh.slice(11, 16))} · ${est}${r.com ? ' · ' + esc(r.com) : ''}</div></div><div class="cant">${fmt(r.cant)}</div>`;
     if (!r.anulado) {
       const b = document.createElement('button'); b.type = 'button'; b.className = 'rojo'; b.textContent = 'Anular';
       b.onclick = async () => {
