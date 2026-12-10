@@ -3,7 +3,7 @@
  */
 'use strict';
 
-const VERSION_APP = '1.0';
+const VERSION_APP = '1.1';
 const $ = (id) => document.getElementById(id);
 const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -109,6 +109,7 @@ function ir(id) {
   document.querySelectorAll('.pantalla').forEach((s) => (s.hidden = s.id !== id));
   $('menu').hidden = true;
   $('bUbic').hidden = !(inv && ubicActual) || id === 'pConfig' || id === 'pInv';
+  pintarTitulo();
   if (id === 'pConfig') pintarConfig();
   if (id === 'pInv') cargarInventarios();
   if (id === 'pUbic') pintarUbicaciones();
@@ -116,6 +117,11 @@ function ir(id) {
   if (id === 'pLect') pintarLecturas();
   if (id === 'pRec') pintarReconteo();
   window.scrollTo(0, 0);
+}
+
+// La barra de arriba siempre dice en qué inventario está el celular.
+function pintarTitulo() {
+  $('titulo').textContent = inv ? `${inv.sucursal} ${inv.fecha} · ${cfg.nombre}` : 'Conteo de inventario';
 }
 
 // ------------------------------------------------------------------ 1. configuración
@@ -174,29 +180,35 @@ async function cargarInventarios() {
     cont.innerHTML = '';
     r.inventarios.forEach((i) => {
       const b = document.createElement('button'); b.type = 'button'; b.className = 'item';
-      b.innerHTML = `<b>${esc(i.sucursal)}</b> — ${esc(i.fecha)}<br><span class="mini">Almacén ${esc(i.almacen)} · ${i.productos} productos${i.ronda > 1 ? ' · RECONTEO ronda ' + i.ronda : ''}</span>`;
+      const actual = i.id === cfg.inv ? ' <span class="mini">✔ (abierto en este celular)</span>' : '';
+      b.innerHTML = `<b>${esc(i.sucursal)}</b> — ${esc(i.fecha)}${actual}<br><span class="mini">Almacén ${esc(i.almacen)} · ${i.productos} productos${i.ronda > 1 ? ' · RECONTEO ronda ' + i.ronda : ''}</span>`;
       b.onclick = () => abrirInventario(i.id);
       cont.appendChild(b);
     });
   } catch (e) { cont.innerHTML = ''; msg.textContent = '✘ ' + e.message; msg.className = 'msg error'; }
 }
 
+let abriendo = false;
 async function abrirInventario(id) {
+  if (abriendo) return;
   if (cfg.inv && cfg.inv !== id && pendientes() > 0) {
     if (!await confirmar('Hay lecturas sin enviar', `Este celular tiene <b>${pendientes()}</b> lecturas del inventario anterior sin enviar. Se guardan y se enviarán cuando vuelva a ese inventario. ¿Cambiar igual?`)) return;
   }
   cfg.inv = id; LS.set('cfg', cfg);
-  cargarLocal();
-  toast('Descargando productos…', '', 8000);
+  cargarLocal(); pintarTitulo();
+  abriendo = true;
+  // La red a veces tarda: que se vea claro que está cambiando y que hay que esperar.
+  if (!$('pInv').hidden) $('listaInv').innerHTML = `<p class="nota">⏳ Abriendo <b>${esc(id)}</b>…<br>Espere, puede tardar hasta un minuto.</p>`;
+  toast('Abriendo ' + id + '…', '', 90000);
   try {
     await estado(true);
     if (!inv) throw new Error('No se pudo abrir el inventario');
-    toast(`✔ ${cat.items.length} productos listos`, 'ok');
+    toast(`✔ Ahora cuenta en ${inv.sucursal} ${inv.fecha} (${cat.items.length} productos)`, 'ok', 4000);
     ir(ubicActual ? 'pConteo' : 'pUbic');
   } catch (e) {
     if (cat.items.length) { toast('Sin conexión: uso los productos guardados', 'error', 3500); ir(ubicActual ? 'pConteo' : 'pUbic'); }
-    else { toast('✘ ' + e.message, 'error', 4000); ir('pInv'); }
-  }
+    else { toast('✘ No se pudo abrir: ' + e.message + '. Toque el inventario otra vez.', 'error', 6000); ir('pInv'); }
+  } finally { abriendo = false; }
 }
 
 function cargarLocal() {
@@ -568,7 +580,7 @@ function pintarConteo() {
   if (!inv) return;
   $('tUbic').textContent = ubicActual || '—';
   $('bUbic').hidden = !ubicActual;
-  $('titulo').textContent = `${inv.sucursal} · ${cfg.nombre}`;
+  pintarTitulo();
   // progreso
   const total = cat.items.length;
   const todos = new Set([...contadosServidor, ...cola.filter((r) => !r.anulado).map((r) => r.cod)]);
