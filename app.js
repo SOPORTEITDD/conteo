@@ -1,0 +1,766 @@
+/* Conteo de inventario — app del celular.
+ * Funciona sin internet: todo se guarda en el celular y se envía al servidor (Apps Script) cuando hay conexión.
+ */
+'use strict';
+
+const VERSION_APP = '1.0';
+const $ = (id) => document.getElementById(id);
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { localStorage.setItem(k, JSON.stringify(v)); },
+};
+
+// ------------------------------------------------------------------ estado
+let cfg = LS.get('cfg', { url: '', clave: '', nombre: '', disp: '', inv: '', auto: false, lector: false });
+if (!cfg.disp) { cfg.disp = 'CEL-' + Math.random().toString(36).slice(2, 7).toUpperCase(); LS.set('cfg', cfg); }
+
+let inv = null;            // datos del inventario elegido
+let cat = { version: '', items: [] };
+let mapa = new Map();      // clave normalizada -> {cod, desc, via}
+let vinculos = [];
+let ubicaciones = [];
+let ubicActual = '';
+let cola = [];             // lecturas de ESTE celular
+let ops = [];              // cambios de ubicaciones / vínculos por enviar
+let aquiServidor = [];     // lo que ya hay en la ubicación actual (todos los celulares)
+let reconteo = [], recontados = new Set();
+let contadosServidor = new Set();
+let ultimoOk = 0, enviando = false, errorSync = '';
+let prod = null;           // producto en la tarjeta
+let tipo = 'CONTEO';
+let editandoUbic = false;
+
+// ------------------------------------------------------------------ utilidades
+const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim();
+const claveCod = (s) => { let t = String(s || '').trim().toUpperCase(); if (/^\d+$/.test(t)) t = t.replace(/^0+(?=\d)/, ''); return t; };
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmt = (n) => Number(n).toLocaleString('es', { maximumFractionDigits: 3 });
+const ahora = () => { const d = new Date(), p = (x) => String(x).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
+const uid = () => cfg.disp + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+const claveInv = (k) => k + '_' + (cfg.inv || 'x');
+
+function toast(txt, clase = '', ms = 2200) {
+  const t = $('toast'); t.textContent = txt; t.className = 'toast ' + clase; t.hidden = false;
+  clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), ms);
+}
+function pitido(ok = true) {
+  try {
+    const ctx = pitido.ctx || (pitido.ctx = new (window.AudioContext || window.webkitAudioContext)());
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.frequency.value = ok ? 1650 : 300; o.type = ok ? 'sine' : 'square';
+    g.gain.value = 0.15; o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + (ok ? 0.12 : 0.35));
+  } catch (e) {}
+  if (navigator.vibrate) navigator.vibrate(ok ? 60 : [80, 60, 80]);
+}
+
+/** Diálogo simple. botones: [{t:'Texto', v:valor, c:'verde'}]. Devuelve el valor elegido (y el texto si hay input). */
+function dialogo(titulo, html, botones, input) {
+  return new Promise((res) => {
+    $('dTit').textContent = titulo; $('dTxt').innerHTML = html;
+    const inp = $('dInp'); inp.hidden = !input;
+    if (input) { inp.value = input.valor || ''; inp.placeholder = input.ph || ''; inp.inputMode = input.modo || 'text'; }
+    const cont = $('dBtns'); cont.innerHTML = '';
+    botones.forEach((b) => {
+      const el = document.createElement('button'); el.type = 'button'; el.textContent = b.t; el.className = b.c || 'secundario';
+      el.onclick = () => { $('dlg').hidden = true; res(input ? { v: b.v, txt: inp.value.trim() } : b.v); };
+      cont.appendChild(el);
+    });
+    $('dlg').hidden = false;
+    if (input) setTimeout(() => inp.focus(), 50);
+  });
+}
+const confirmar = (tit, html, si = 'Sí', no = 'No') =>
+  dialogo(tit, html, [{ t: si, v: true, c: 'verde' }, { t: no, v: false }]);
+
+// ------------------------------------------------------------------ servidor
+async function api(accion, datos = {}, tiempo = 30000) {
+  if (!cfg.url) throw new Error('Falta configurar el servidor');
+  const ctrl = new AbortController(); const h = setTimeout(() => ctrl.abort(), tiempo);
+  try {
+    const r = await fetch(cfg.url, {
+      method: 'POST', redirect: 'follow', signal: ctrl.signal,
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(Object.assign({ accion, clave: cfg.clave }, datos)),
+    });
+    if (!r.ok) throw new Error('El servidor respondió ' + r.status);
+    const j = await r.json();
+    if (!j.ok) { const e = new Error(j.error || 'Error del servidor'); e.servidor = true; throw e; }
+    return j;
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('Sin respuesta del servidor (revise el WiFi)');
+    if (e instanceof TypeError) throw new Error('Sin conexión con el servidor');
+    throw e;
+  } finally { clearTimeout(h); }
+}
+
+// ------------------------------------------------------------------ navegación
+function ir(id) {
+  document.querySelectorAll('.pantalla').forEach((s) => (s.hidden = s.id !== id));
+  $('menu').hidden = true;
+  $('bUbic').hidden = !(inv && ubicActual) || id === 'pConfig' || id === 'pInv';
+  if (id === 'pConfig') pintarConfig();
+  if (id === 'pInv') cargarInventarios();
+  if (id === 'pUbic') pintarUbicaciones();
+  if (id === 'pConteo') { if (!ubicActual) return ir('pUbic'); pintarConteo(); estado(); }
+  if (id === 'pLect') pintarLecturas();
+  if (id === 'pRec') pintarReconteo();
+  window.scrollTo(0, 0);
+}
+
+// ------------------------------------------------------------------ 1. configuración
+function leerLinkConfig() {
+  const m = /[#&]c=([^&]+)/.exec(location.hash);
+  if (!m) return false;
+  try {
+    const b = m[1].replace(/-/g, '+').replace(/_/g, '/');
+    const j = JSON.parse(decodeURIComponent(escape(atob(b))));
+    if (j.u) cfg.url = j.u; if (j.k) cfg.clave = String(j.k);
+    if (j.i) cfg.inv = j.i;
+    LS.set('cfg', cfg);
+    history.replaceState(null, '', location.pathname + location.search);
+    return true;
+  } catch (e) { return false; }
+}
+function linkConfig() {
+  const j = JSON.stringify({ u: cfg.url, k: cfg.clave, i: cfg.inv });
+  const b = btoa(unescape(encodeURIComponent(j))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return location.origin + location.pathname + '#c=' + b;
+}
+function pintarConfig() {
+  $('cNombre').value = cfg.nombre; $('cUrl').value = cfg.url; $('cClave').value = cfg.clave; $('cMsg').textContent = '';
+}
+async function guardarConfig() {
+  const msg = $('cMsg');
+  const nombre = $('cNombre').value.trim(), url = $('cUrl').value.trim(), clave = $('cClave').value.trim();
+  if (!nombre) { msg.textContent = 'Escriba su nombre.'; msg.className = 'msg error'; return; }
+  if (!/^https?:\/\//.test(url)) { msg.textContent = 'La dirección del servidor no es válida.'; msg.className = 'msg error'; return; }
+  const ant = Object.assign({}, cfg);
+  cfg.nombre = nombre; cfg.url = url; cfg.clave = clave;
+  msg.textContent = 'Conectando…'; msg.className = 'msg';
+  try {
+    await api('ping');
+    LS.set('cfg', cfg);
+    msg.textContent = '✔ Conectado'; msg.className = 'msg ok';
+    if (cfg.inv && ant.url === cfg.url) return abrirInventario(cfg.inv);
+    ir('pInv');
+  } catch (e) {
+    if (!e.servidor && ant.url === url && ant.clave === clave) { LS.set('cfg', cfg); msg.textContent = 'Guardado. ' + e.message; }
+    else { cfg = ant; msg.textContent = '✘ ' + e.message; }
+    msg.className = 'msg error';
+  }
+}
+
+// ------------------------------------------------------------------ 2. inventarios
+async function cargarInventarios() {
+  const cont = $('listaInv'), msg = $('iMsg');
+  cont.innerHTML = '<p class="nota">Buscando inventarios abiertos…</p>'; msg.textContent = '';
+  try {
+    const r = await api('inventarios');
+    if (!r.inventarios.length) {
+      cont.innerHTML = '<p class="nota">No hay inventarios abiertos. El auditor debe presionar «SUBIR STOCK A CELULARES» en el Excel.</p>';
+      return;
+    }
+    cont.innerHTML = '';
+    r.inventarios.forEach((i) => {
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'item';
+      b.innerHTML = `<b>${esc(i.sucursal)}</b> — ${esc(i.fecha)}<br><span class="mini">Almacén ${esc(i.almacen)} · ${i.productos} productos${i.ronda > 1 ? ' · RECONTEO ronda ' + i.ronda : ''}</span>`;
+      b.onclick = () => abrirInventario(i.id);
+      cont.appendChild(b);
+    });
+  } catch (e) { cont.innerHTML = ''; msg.textContent = '✘ ' + e.message; msg.className = 'msg error'; }
+}
+
+async function abrirInventario(id) {
+  if (cfg.inv && cfg.inv !== id && pendientes() > 0) {
+    if (!await confirmar('Hay lecturas sin enviar', `Este celular tiene <b>${pendientes()}</b> lecturas del inventario anterior sin enviar. Se guardan y se enviarán cuando vuelva a ese inventario. ¿Cambiar igual?`)) return;
+  }
+  cfg.inv = id; LS.set('cfg', cfg);
+  cargarLocal();
+  toast('Descargando productos…', '', 8000);
+  try {
+    await estado(true);
+    if (!inv) throw new Error('No se pudo abrir el inventario');
+    toast(`✔ ${cat.items.length} productos listos`, 'ok');
+    ir(ubicActual ? 'pConteo' : 'pUbic');
+  } catch (e) {
+    if (cat.items.length) { toast('Sin conexión: uso los productos guardados', 'error', 3500); ir(ubicActual ? 'pConteo' : 'pUbic'); }
+    else { toast('✘ ' + e.message, 'error', 4000); ir('pInv'); }
+  }
+}
+
+function cargarLocal() {
+  inv = LS.get(claveInv('inv'), null);
+  cat = LS.get(claveInv('cat'), { version: '', items: [] });
+  vinculos = LS.get('vinculos', []);
+  ubicaciones = LS.get(claveInv('ubic'), []);
+  cola = LS.get(claveInv('cola'), []);
+  ops = LS.get(claveInv('ops'), []);
+  ubicActual = LS.get(claveInv('ubicActual'), '');
+  reconteo = LS.get(claveInv('rec'), []);
+  armarMapa();
+}
+function guardarCola() { LS.set(claveInv('cola'), cola); LS.set(claveInv('ops'), ops); pintarSync(); }
+
+function armarMapa() {
+  mapa = new Map();
+  cat.items.forEach(([c, d]) => mapa.set(claveCod(c), { cod: c, desc: d, via: 'sap' }));
+  vinculos.forEach(([b, c, d]) => {
+    const k = claveCod(b);
+    if (!mapa.has(k)) { const p = mapa.get(claveCod(c)); mapa.set(k, { cod: c, desc: p ? p.desc : d, via: 'vinculo', barra: b }); }
+  });
+  cola.forEach((r) => { if (r.nuevo && !r.anulado && !mapa.has(claveCod(r.cod))) mapa.set(claveCod(r.cod), { cod: r.cod, desc: r.desc, via: 'nuevo' }); });
+  cat.busq = cat.items.map(([c, d]) => [c, d, norm(c + ' ' + d)]);
+}
+
+// ------------------------------------------------------------------ sincronización
+const pendientes = () => cola.filter((r) => (r.anulado ? !r.anulEnviado : !r.enviado)).length + ops.length;
+
+async function enviar() {
+  if (enviando || !cfg.inv || !cfg.url) return;
+  const lote = [];
+  for (const r of cola) {
+    if (lote.length >= 150) break;
+    if (r.anulado) { if (!r.anulEnviado) lote.push({ uid: r.uid, anular: true }); }
+    else if (!r.enviado) lote.push(r);
+  }
+  const misOps = ops.slice(0, 50);
+  if (!lote.length && !misOps.length) return;
+  enviando = true; pintarSync();
+  try {
+    const r = await api('lote', { inv: cfg.inv, registros: lote, ops: misOps });
+    const ok = new Set(r.recibidos || []);
+    cola.forEach((x) => { if (ok.has(x.uid)) { if (x.anulado) x.anulEnviado = true; else x.enviado = true; } });
+    ops = ops.slice(misOps.length);
+    errorSync = ''; ultimoOk = Date.now();
+    guardarCola();
+  } catch (e) {
+    errorSync = e.message;
+    if (e.servidor && /cerrado|no existe/i.test(e.message)) toast('✘ ' + e.message, 'error', 5000);
+  } finally { enviando = false; pintarSync(); }
+  if (pendientes() > 0 && !errorSync) setTimeout(enviar, 300);
+}
+
+async function estado(forzarCatalogo = false) {
+  if (!cfg.inv) return;
+  await enviar();
+  try {
+    const r = await api('estado', { inv: cfg.inv, ubic: ubicActual });
+    inv = r.inv; LS.set(claveInv('inv'), inv);
+    ubicaciones = aplicarOpsLocales(r.ubicaciones); LS.set(claveInv('ubic'), r.ubicaciones);
+    vinculos = r.vinculos; LS.set('vinculos', vinculos);
+    reconteo = r.reconteo || []; LS.set(claveInv('rec'), reconteo);
+    recontados = new Set(r.recontados || []);
+    contadosServidor = new Set((r.contados || []).map(String));
+    aquiServidor = r.aqui || [];
+    if (forzarCatalogo || inv.version !== cat.version || !cat.items.length) {
+      const c = await api('catalogo', { inv: cfg.inv }, 60000);
+      cat = { version: c.version, items: c.items }; LS.set(claveInv('cat'), cat);
+    }
+    armarMapa();
+    errorSync = ''; ultimoOk = Date.now();
+  } catch (e) {
+    errorSync = e.message;
+    if (forzarCatalogo && !cat.items.length) throw e;
+  } finally { pintarSync(); pintarRonda(); refrescarPantalla(); }
+}
+
+function aplicarOpsLocales(lista) {
+  let l = lista.slice();
+  ops.forEach((o) => {
+    if (o.op === 'ubic_add') o.nombres.forEach((n) => { if (!l.some((x) => x.toUpperCase() === n)) l.push(n); });
+    if (o.op === 'ubic_del') l = l.filter((x) => x.toUpperCase() !== o.nombre);
+    if (o.op === 'ubic_ren') l = l.map((x) => (x.toUpperCase() === o.de ? o.a : x));
+  });
+  return l.sort(ordenNatural);
+}
+
+function pintarSync() {
+  const p = pendientes(), punto = $('pSync'), t = $('tSync');
+  if (!cfg.inv) { punto.className = 'punto'; t.textContent = ''; return; }
+  if (enviando) { punto.className = 'punto pend'; t.textContent = 'enviando…'; }
+  else if (errorSync) { punto.className = 'punto error'; t.textContent = p ? p + ' sin enviar' : 'sin conexión'; }
+  else if (p) { punto.className = 'punto pend'; t.textContent = p + ' por enviar'; }
+  else { punto.className = 'punto ok'; t.textContent = 'al día'; }
+}
+
+function pintarRonda() {
+  const b = $('bandaRonda');
+  const enRec = inv && inv.ronda > 1 && reconteo.length;
+  b.hidden = !enRec; $('mRec').hidden = !enRec;
+  if (enRec) {
+    const hechos = reconteo.filter((c) => recontados.has(c) || cola.some((r) => !r.anulado && r.cod === c && r.ronda >= inv.ronda)).length;
+    b.textContent = `🔁 RECONTEO (ronda ${inv.ronda}): ${hechos} de ${reconteo.length} productos`;
+    b.onclick = () => ir('pRec');
+  }
+}
+
+function refrescarPantalla() {
+  const vis = document.querySelector('.pantalla:not([hidden])');
+  if (!vis) return;
+  if (vis.id === 'pConteo') pintarConteo();
+  if (vis.id === 'pUbic' && !editandoUbic) pintarUbicaciones();
+  if (vis.id === 'pRec') pintarReconteo();
+}
+
+// ------------------------------------------------------------------ 3. ubicaciones
+function ordenNatural(a, b) {
+  const ra = /^([A-Za-z]*)(\d*)(.*)$/.exec(a), rb = /^([A-Za-z]*)(\d*)(.*)$/.exec(b);
+  const la = ra[1].toUpperCase(), lb = rb[1].toUpperCase();
+  if (la !== lb) return la < lb ? -1 : 1;
+  const na = ra[2] === '' ? -1 : +ra[2], nb = rb[2] === '' ? -1 : +rb[2];
+  if (na !== nb) return na - nb;
+  return ra[3].localeCompare(rb[3]);
+}
+
+function pintarUbicaciones() {
+  if (!inv) return ir('pInv');
+  $('uTitulo').textContent = editandoUbic ? 'Toque una ubicación para cambiarla o borrarla' : '¿En qué ubicación está?';
+  const f = $('uBuscar').value.trim().toUpperCase();
+  const grid = $('gridUbic'); grid.innerHTML = ''; grid.classList.toggle('editando', editandoUbic);
+  const lista = ubicaciones.filter((u) => !f || u.toUpperCase().includes(f));
+  let letraAnt = null;
+  lista.forEach((u) => {
+    const letra = (/^[A-Za-z]+/.exec(u) || [''])[0].toUpperCase();
+    if (lista.length > 12 && letra !== letraAnt) {
+      const l = document.createElement('div'); l.className = 'letra'; l.textContent = letra ? 'Estante ' + letra : 'Otras'; grid.appendChild(l);
+    }
+    letraAnt = letra;
+    const b = document.createElement('button'); b.type = 'button'; b.textContent = u;
+    if (u === ubicActual) b.className = 'actual';
+    b.onclick = () => (editandoUbic ? editarUbic(u) : elegirUbic(u));
+    grid.appendChild(b);
+  });
+  if (f && !ubicaciones.some((u) => u.toUpperCase() === f) && !editandoUbic) {
+    const b = document.createElement('button'); b.type = 'button'; b.textContent = '+ ' + f; b.className = 'actual';
+    b.style.background = 'var(--verde)'; b.style.borderColor = 'var(--verde)';
+    b.onclick = async () => { if (await confirmar('Nueva ubicación', `¿Crear la ubicación <b>${esc(f)}</b> y contar ahí?`)) { agregarUbics([f]); elegirUbic(f); } };
+    grid.appendChild(b);
+  }
+  $('uVacio').hidden = ubicaciones.length > 0 || !!f;
+  $('uEdicion').hidden = !editandoUbic;
+  $('uEditar').hidden = editandoUbic;
+  vistaGenerar();
+}
+
+function elegirUbic(u) {
+  ubicActual = u; LS.set(claveInv('ubicActual'), u);
+  $('uBuscar').value = ''; aquiServidor = [];
+  toast('📍 Ubicación ' + u, 'ok', 1500);
+  ir('pConteo');
+}
+
+function agregarUbics(nombres) {
+  nombres = nombres.map((n) => n.trim().toUpperCase()).filter((n) => n && !ubicaciones.some((x) => x.toUpperCase() === n));
+  if (!nombres.length) return 0;
+  ops.push({ op: 'ubic_add', nombres });
+  ubicaciones = ubicaciones.concat(nombres).sort(ordenNatural);
+  guardarCola(); enviar();
+  return nombres.length;
+}
+
+async function editarUbic(u) {
+  const r = await dialogo('Ubicación ' + u, 'Escriba el nombre nuevo o bórrela.',
+    [{ t: 'Guardar nombre', v: 'ren', c: 'verde' }, { t: '🗑 Borrar ubicación', v: 'del', c: 'rojo' }, { t: 'Cancelar', v: null }],
+    { valor: u, ph: 'Nombre' });
+  if (!r.v) return;
+  if (r.v === 'del') {
+    const hay = cola.some((x) => !x.anulado && x.ubic === u);
+    if (!await confirmar('Borrar ' + u, (hay ? '<b>Ya hay lecturas en esta ubicación.</b> Esas lecturas NO se borran. ' : '') + '¿Quitar la ubicación de la lista?')) return;
+    ops.push({ op: 'ubic_del', nombre: u.toUpperCase() });
+    ubicaciones = ubicaciones.filter((x) => x !== u);
+    if (ubicActual === u) { ubicActual = ''; LS.set(claveInv('ubicActual'), ''); }
+  } else {
+    const a = r.txt.toUpperCase();
+    if (!a || a === u.toUpperCase()) return;
+    if (ubicaciones.some((x) => x.toUpperCase() === a)) return toast('Ya existe ' + a, 'error');
+    ops.push({ op: 'ubic_ren', de: u.toUpperCase(), a });
+    ubicaciones = ubicaciones.map((x) => (x === u ? a : x)).sort(ordenNatural);
+    if (ubicActual === u) { ubicActual = a; LS.set(claveInv('ubicActual'), a); }
+  }
+  guardarCola(); enviar(); pintarUbicaciones();
+}
+
+function generarLista() {
+  const est = Math.max(1, Math.min(26, parseInt($('gEst').value, 10) || 0));
+  const niv = Math.max(1, Math.min(20, parseInt($('gNiv').value, 10) || 0));
+  const l0 = (($('gLetra').value || 'A').toUpperCase().charCodeAt(0));
+  const r = [];
+  for (let e = 0; e < est; e++) {
+    const code = l0 + e; if (code > 90) break;
+    for (let n = 1; n <= niv; n++) r.push(String.fromCharCode(code) + n);
+  }
+  return r;
+}
+function vistaGenerar() {
+  const l = generarLista();
+  if (!l.length) { $('gVista').textContent = ''; return; }
+  const ult = String.fromCharCode(l[l.length - 1].charCodeAt(0));
+  $('gVista').textContent = `Crea ${l.length} ubicaciones: ${l[0]} … ${l[l.length - 1]} (estantes ${l[0][0]} a ${ult}).`;
+}
+
+// ------------------------------------------------------------------ 4. conteo
+function buscarProductos(q) {
+  const t = norm(q); if (!t) return [];
+  const pal = t.split(' ');
+  const r = [];
+  for (const [c, d, n] of cat.busq) {
+    if (pal.every((p) => n.includes(p))) { r.push({ cod: c, desc: d }); if (r.length >= 40) break; }
+  }
+  return r;
+}
+
+async function leerCodigo(txt, desdeCamara) {
+  txt = String(txt || '').trim();
+  if (!txt) return;
+  $('qBuscar').value = '';
+  $('resultados').innerHTML = '';
+  // ¿Es una ubicación? (etiqueta de estante)
+  const u = ubicaciones.find((x) => x.toUpperCase() === txt.toUpperCase());
+  if (u && !mapa.has(claveCod(txt))) { pitido(true); elegirUbic(u); return; }
+  const p = mapa.get(claveCod(txt));
+  if (p) { pitido(true); mostrarProducto(p.cod, p.desc, { barra: p.via === 'vinculo' ? txt : '', nuevo: p.via === 'nuevo' }); return; }
+  if (!desdeCamara && /\D/.test(txt)) {   // texto: buscar por nombre
+    const res = buscarProductos(txt);
+    pintarResultados(res, null);
+    if (!res.length) $('resultados').innerHTML = `<p class="nota">No encontré «${esc(txt)}».</p>`;
+    return;
+  }
+  pitido(false);
+  codigoDesconocido(txt);
+}
+
+function pintarResultados(res, barraVincular) {
+  const cont = $('resultados'); cont.innerHTML = '';
+  res.forEach((p) => {
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'item';
+    b.innerHTML = `<b>${esc(p.cod)}</b> — ${esc(p.desc)}`;
+    b.onclick = async () => {
+      if (barraVincular) {
+        if (!await confirmar('Vincular código', `El código de barras <b>${esc(barraVincular)}</b> quedará vinculado a:<br><br><b>${esc(p.cod)}</b> — ${esc(p.desc)}<br><br>La próxima vez se reconoce solo, en todos los celulares.`, 'Vincular', 'Cancelar')) return;
+        ops.push({ op: 'vincular', barra: barraVincular, cod: p.cod, desc: p.desc, quien: cfg.nombre });
+        vinculos.push([barraVincular, p.cod, p.desc]); LS.set('vinculos', vinculos); armarMapa(); guardarCola(); enviar();
+        toast('✔ Código vinculado', 'ok');
+      }
+      cont.innerHTML = ''; $('qBuscar').value = '';
+      mostrarProducto(p.cod, p.desc, { barra: barraVincular || '' });
+    };
+    cont.appendChild(b);
+  });
+}
+
+async function codigoDesconocido(barra) {
+  const v = await dialogo('Código no encontrado',
+    `El código <b>${esc(barra)}</b> no está en la lista de productos.<br><br>Si es un producto de SAP con otro código de barras, búsquelo por nombre para vincularlo.`,
+    [{ t: '🔗 Buscar por nombre y vincular', v: 'vin', c: 'verde' }, { t: '➕ Registrar como producto nuevo', v: 'nuevo' }, { t: 'Cancelar', v: null }]);
+  if (v === 'vin') {
+    const r = await dialogo('Buscar producto', 'Escriba parte del nombre del producto:', [{ t: 'Buscar', v: true, c: 'verde' }, { t: 'Cancelar', v: false }], { ph: 'Ej.: vaso 12 oz' });
+    if (!r.v || !r.txt) return;
+    const res = buscarProductos(r.txt);
+    if (!res.length) { toast('No encontré «' + r.txt + '»', 'error'); return codigoDesconocido(barra); }
+    pintarResultados(res, barra);
+    $('resultados').insertAdjacentHTML('afterbegin', `<div class="aviso">Toque el producto al que pertenece el código ${esc(barra)}:</div>`);
+  } else if (v === 'nuevo') {
+    const r = await dialogo('Producto que no está en SAP', `Código <b>${esc(barra)}</b>. Escriba qué producto es:`,
+      [{ t: 'Continuar', v: true, c: 'verde' }, { t: 'Cancelar', v: false }], { ph: 'Descripción del producto' });
+    if (!r.v || !r.txt) return;
+    mostrarProducto(barra, r.txt.toUpperCase(), { nuevo: true });
+  }
+}
+
+function enReconteo(cod) { return inv && inv.ronda > 1 && reconteo.includes(String(cod)); }
+
+function mostrarProducto(cod, desc, extra = {}) {
+  prod = { cod: String(cod), desc, nuevo: !!extra.nuevo, barra: extra.barra || '' };
+  $('tCod').textContent = prod.cod;
+  $('tDesc').textContent = desc;
+  $('tNuevo').hidden = !prod.nuevo;
+  $('tVincular').hidden = !prod.barra;
+  $('tVincular').textContent = prod.barra ? `Leído con el código de barras ${prod.barra} (vinculado)` : '';
+  const ya = totalesAqui().filter((a) => a.cod === prod.cod);
+  const aq = $('tAqui');
+  if (ya.length) {
+    aq.hidden = false;
+    aq.innerHTML = '⚠ Ya contado en <b>' + esc(ubicActual) + '</b>: ' + ya.map((a) =>
+      `<b>${fmt(a.cant)}</b> ${a.tipo !== 'CONTEO' ? '(' + a.tipo.toLowerCase() + ') ' : ''}<span class="mini">${esc(a.quien)}</span>`).join(' · ') +
+      '<br><span class="mini">Lo que escriba ahora se SUMA.</span>';
+  } else aq.hidden = true;
+  const rec = $('tRec');
+  if (inv && inv.ronda > 1) {
+    rec.hidden = false;
+    rec.textContent = enReconteo(prod.cod) ? `🔁 En reconteo: cuéntelo de nuevo en todas sus ubicaciones.` : 'Este producto no está en la lista de reconteo: se suma al primer conteo.';
+  } else rec.hidden = true;
+  ponerTipo('CONTEO');
+  $('tCant').value = ''; $('tCom').value = '';
+  $('tarjeta').hidden = false; $('zonaLeer').hidden = true;
+  setTimeout(() => { $('tCant').focus(); $('tarjeta').scrollIntoView({ block: 'start', behavior: 'smooth' }); }, 60);
+}
+
+function ponerTipo(t) {
+  tipo = t;
+  document.querySelectorAll('.tipos button').forEach((b) => b.classList.toggle('activo', b.dataset.tipo === t));
+  $('lCom').hidden = t === 'CONTEO';
+}
+
+function cerrarTarjeta() {
+  prod = null; $('tarjeta').hidden = true; $('zonaLeer').hidden = false;
+  if (cfg.lector) setTimeout(() => $('qBuscar').focus(), 50);
+}
+
+async function guardarLectura() {
+  if (!prod) return;
+  const s = $('tCant').value.trim().replace(',', '.');
+  const n = Number(s);
+  if (s === '' || !isFinite(n) || n < 0) { toast('Escriba una cantidad válida', 'error'); $('tCant').focus(); return; }
+  if (n === 0 && !await confirmar('Cantidad cero', '¿Registrar <b>0</b> (buscado y no hay)?')) return;
+  if (n > 100000 && !await confirmar('Cantidad muy grande', `¿Seguro que son <b>${fmt(n)}</b>?`)) return;
+  const r = {
+    uid: uid(), fh: ahora(), contador: cfg.nombre, disp: cfg.disp, ubic: ubicActual, cod: prod.cod, desc: prod.desc,
+    cant: n, tipo, com: tipo === 'CONTEO' ? '' : $('tCom').value.trim(), ronda: enReconteo(prod.cod) ? inv.ronda : 1,
+    nuevo: prod.nuevo, barra: prod.barra, enviado: false,
+  };
+  cola.push(r); guardarCola();
+  if (prod.nuevo) armarMapa();
+  pitido(true);
+  toast(`✔ ${fmt(n)} — ${prod.desc.slice(0, 40)}`, 'ok');
+  cerrarTarjeta(); pintarConteo(); pintarRonda();
+  enviar();
+  if (cfg.auto && !cfg.lector) setTimeout(() => abrirCamara(leerCodigo), 400);
+}
+
+/** Totales de la ubicación actual: servidor + lecturas locales que el servidor todavía no tiene. */
+function totalesAqui() {
+  const m = new Map();
+  const enServidor = new Set();
+  aquiServidor.forEach(([cod, t, cant, quien, ronda, uids, desc]) => {
+    (uids || []).forEach((u) => enServidor.add(u));
+    const k = cod + '|' + t + '|' + ronda;
+    m.set(k, { cod, tipo: t, cant: Number(cant), quien, ronda, desc });
+  });
+  cola.forEach((r) => {
+    if (r.ubic !== ubicActual) return;
+    const k = r.cod + '|' + r.tipo + '|' + r.ronda;
+    if (r.anulado) {
+      if (enServidor.has(r.uid) && m.has(k)) { m.get(k).cant -= r.cant; m.get(k).restado = true; }   // anulada pero el servidor aún no lo sabe
+      return;
+    }
+    if (enServidor.has(r.uid)) return;
+    if (!m.has(k)) m.set(k, { cod: r.cod, tipo: r.tipo, cant: 0, quien: '', ronda: r.ronda, desc: r.desc });
+    const a = m.get(k); a.cant += r.cant;
+    if (!a.quien.includes(cfg.nombre)) a.quien = a.quien ? a.quien + ', ' + cfg.nombre : cfg.nombre;
+  });
+  return [...m.values()].filter((a) => !(a.restado && Math.abs(a.cant) < 1e-9));
+}
+
+function descDe(cod) { const p = mapa.get(claveCod(cod)); return p ? p.desc : ''; }
+
+function pintarConteo() {
+  if (!inv) return;
+  $('tUbic').textContent = ubicActual || '—';
+  $('bUbic').hidden = !ubicActual;
+  $('titulo').textContent = `${inv.sucursal} · ${cfg.nombre}`;
+  // progreso
+  const total = cat.items.length;
+  const todos = new Set([...contadosServidor, ...cola.filter((r) => !r.anulado).map((r) => r.cod)]);
+  const cont = [...todos].filter((c) => mapa.get(claveCod(c))?.via === 'sap').length;
+  const pct = total ? Math.round((cont / total) * 100) : 0;
+  $('progBarra').style.width = pct + '%';
+  $('progTxt').textContent = `${cont} de ${total} productos con conteo (${pct} %)`;
+  // en esta ubicación
+  const lista = totalesAqui().map((a) => Object.assign(a, { desc: descDe(a.cod) || a.desc || '' })).sort((a, b) => a.desc.localeCompare(b.desc));
+  const c = $('listaAqui'); c.innerHTML = '';
+  if (!lista.length) c.innerHTML = '<p class="nota">Todavía no hay nada contado aquí.</p>';
+  lista.forEach((a) => {
+    const d = document.createElement('div'); d.className = 'item';
+    const etq = a.tipo === 'AVERIA' ? '<span class="etq rojo">AVERÍA</span> ' : a.tipo === 'MUESTRA' ? '<span class="etq nar">MUESTRA</span> ' : '';
+    d.innerHTML = `<div class="crece">${etq}${a.ronda > 1 ? '<span class="etq verde">R' + a.ronda + '</span> ' : ''}<b>${esc(a.cod)}</b> ${esc(a.desc)}${mapa.get(claveCod(a.cod))?.via === 'sap' || mapa.get(claveCod(a.cod))?.via === 'vinculo' ? '' : ' <span class="etq rojo">NO SAP</span>'}<div class="mini">${esc(a.quien)}</div></div><div class="cant">${fmt(a.cant)}</div>`;
+    c.appendChild(d);
+  });
+  $('aquiTot').textContent = lista.length ? lista.length + (lista.length === 1 ? ' producto' : ' productos') : '';
+  if (cfg.lector && $('tarjeta').hidden && document.activeElement !== $('qBuscar')) $('qBuscar').focus();
+}
+
+// ------------------------------------------------------------------ 5. mis lecturas
+function pintarLecturas() {
+  const f = norm($('lFiltro').value);
+  const c = $('listaLect'); c.innerHTML = '';
+  const l = cola.slice().reverse().filter((r) => !f || norm(r.ubic + ' ' + r.cod + ' ' + r.desc).includes(f));
+  if (!l.length) c.innerHTML = '<p class="nota">No hay lecturas.</p>';
+  l.slice(0, 400).forEach((r) => {
+    const d = document.createElement('div'); d.className = 'item' + (r.anulado ? ' anulado' : '');
+    const est = r.anulado ? 'anulada' : r.enviado ? '✔ enviada' : '⏳ por enviar';
+    const etq = r.tipo === 'AVERIA' ? '<span class="etq rojo">AVERÍA</span> ' : r.tipo === 'MUESTRA' ? '<span class="etq nar">MUESTRA</span> ' : '';
+    d.innerHTML = `<div class="crece"><span class="etq">${esc(r.ubic)}</span> ${etq}<b>${esc(r.cod)}</b> ${esc(r.desc)}<div class="mini">${esc(r.fh.slice(11, 16))} · ${est}${r.com ? ' · ' + esc(r.com) : ''}</div></div><div class="cant">${fmt(r.cant)}</div>`;
+    if (!r.anulado) {
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'rojo'; b.textContent = 'Anular';
+      b.onclick = async () => {
+        if (!await confirmar('Anular lectura', `¿Anular <b>${fmt(r.cant)}</b> de ${esc(r.desc)} en ${esc(r.ubic)}?`, 'Anular', 'No')) return;
+        r.anulado = true; r.anulEnviado = false; guardarCola(); enviar(); pintarLecturas(); toast('Lectura anulada');
+      };
+      d.appendChild(b);
+    }
+    c.appendChild(d);
+  });
+}
+
+function respaldoCSV() {
+  const q = (v) => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const filas = [['Fecha/hora', 'Contador', 'Ubicación', 'Código', 'Descripción', 'Cantidad', 'Tipo', 'Comentario', 'Ronda', 'Estado']];
+  cola.forEach((r) => filas.push([r.fh, r.contador, r.ubic, r.cod, r.desc, r.cant, r.tipo, r.com, r.ronda, r.anulado ? 'ANULADA' : r.enviado ? 'ENVIADA' : 'PENDIENTE']));
+  const csv = '﻿' + filas.map((f) => f.map(q).join(';')).join('\r\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  a.download = `respaldo conteo ${cfg.inv} ${cfg.nombre}.csv`.replace(/[\\/:*?"<>|]/g, '-');
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+// ------------------------------------------------------------------ 6. reconteo
+function pintarReconteo() {
+  const c = $('listaRec'); c.innerHTML = '';
+  reconteo.forEach((cod) => {
+    const hecho = recontados.has(cod) || cola.some((r) => !r.anulado && r.cod === cod && inv && r.ronda >= inv.ronda);
+    const d = document.createElement('div'); d.className = 'item' + (hecho ? ' ok' : '');
+    d.innerHTML = `<div class="crece"><b>${esc(cod)}</b> ${esc(descDe(cod))}</div><div>${hecho ? '✔' : 'pendiente'}</div>`;
+    c.appendChild(d);
+  });
+}
+
+// ------------------------------------------------------------------ cámara
+let camStream = null, camActiva = false;
+const FORMATOS = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'code_93', 'itf', 'codabar', 'qr_code', 'data_matrix'];
+
+async function abrirCamara(alLeer, texto = 'Apunte al código de barras') {
+  if (!('BarcodeDetector' in window)) {
+    await dialogo('Cámara no disponible', 'Este navegador no puede leer códigos con la cámara.<br><br>Use <b>Google Chrome</b> actualizado en Android, o escriba el código / use un lector Bluetooth.', [{ t: 'Entendido', v: 1, c: 'verde' }]);
+    return;
+  }
+  let det;
+  try {
+    const sop = await BarcodeDetector.getSupportedFormats();
+    det = new BarcodeDetector({ formats: FORMATOS.filter((f) => sop.includes(f)) });
+  } catch (e) { det = new BarcodeDetector(); }
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+  } catch (e) {
+    toast('No se pudo abrir la cámara: dé permiso a la cámara en Chrome', 'error', 4000); return;
+  }
+  const v = $('video'); v.srcObject = camStream; $('camTxt').textContent = texto;
+  $('cam').hidden = false; camActiva = true;
+  try { await v.play(); } catch (e) {}
+  const pista = camStream.getVideoTracks()[0];
+  const cap = pista.getCapabilities ? pista.getCapabilities() : {};
+  $('camLuz').hidden = !cap.torch; let luz = false;
+  $('camLuz').onclick = () => { luz = !luz; pista.applyConstraints({ advanced: [{ torch: luz }] }).catch(() => {}); };
+  let ultimo = '', veces = 0;
+  const ciclo = async () => {
+    if (!camActiva) return;
+    try {
+      if (v.readyState >= 2) {
+        const r = await det.detect(v);
+        if (r.length) {
+          const val = r[0].rawValue;
+          veces = val === ultimo ? veces + 1 : 1; ultimo = val;
+          if (veces >= 2 || /^(ean|upc)/.test(r[0].format)) { cerrarCamara(); alLeer(val, true); return; }
+        }
+      }
+    } catch (e) {}
+    setTimeout(ciclo, 90);
+  };
+  ciclo();
+}
+function cerrarCamara() {
+  camActiva = false; $('cam').hidden = true;
+  if (camStream) camStream.getTracks().forEach((t) => t.stop());
+  camStream = null;
+}
+
+// ------------------------------------------------------------------ eventos
+function eventos() {
+  $('bGuardarCfg').onclick = guardarConfig;
+  $('bRecargarInv').onclick = cargarInventarios;
+  $('bMenu').onclick = () => {
+    $('mInfo').innerHTML = inv ? `<b>${esc(inv.sucursal)}</b> · ${esc(inv.fecha)}<br>${esc(cfg.nombre)} · ${esc(cfg.disp)} · v${VERSION_APP}` : 'v' + VERSION_APP;
+    $('optAuto').checked = !!cfg.auto; $('optLector').checked = !!cfg.lector;
+    $('menu').hidden = false;
+  };
+  $('menu').onclick = (e) => { if (e.target.id === 'menu') $('menu').hidden = true; };
+  $('mCerrar').onclick = () => ($('menu').hidden = true);
+  document.querySelectorAll('[data-ir]').forEach((b) => (b.onclick = () => {
+    if ((b.dataset.ir === 'pConteo' || b.dataset.ir === 'pUbic' || b.dataset.ir === 'pLect') && !inv) return ir('pInv');
+    ir(b.dataset.ir);
+  }));
+  $('mSync').onclick = async () => { $('menu').hidden = true; toast('Sincronizando…'); await estado(); toast(errorSync ? '✘ ' + errorSync : '✔ Al día', errorSync ? 'error' : 'ok'); };
+  $('optAuto').onchange = (e) => { cfg.auto = e.target.checked; LS.set('cfg', cfg); };
+  $('optLector').onchange = (e) => { cfg.lector = e.target.checked; LS.set('cfg', cfg); };
+  $('mCompartir').onclick = async () => {
+    const url = linkConfig();
+    const txt = 'Abra este link en Chrome para configurar el conteo de inventario:';
+    if (navigator.share) { try { await navigator.share({ title: 'Conteo de inventario', text: txt, url }); return; } catch (e) { if (e.name === 'AbortError') return; } }
+    try { await navigator.clipboard.writeText(url); toast('Link copiado: péguelo en WhatsApp', 'ok', 3000); }
+    catch (e) { dialogo('Link de configuración', `<input value="${esc(url)}" readonly onclick="this.select()">`, [{ t: 'Cerrar', v: 1 }]); }
+  };
+
+  $('bUbic').onclick = () => ir('pUbic');
+  $('uBuscar').oninput = pintarUbicaciones;
+  $('uBuscar').onkeydown = (e) => {
+    if (e.key !== 'Enter') return;
+    const f = $('uBuscar').value.trim().toUpperCase(); if (!f) return;
+    const u = ubicaciones.find((x) => x.toUpperCase() === f);
+    if (u) elegirUbic(u); else pintarUbicaciones();
+  };
+  $('uCam').onclick = () => abrirCamara((t) => {
+    const u = ubicaciones.find((x) => x.toUpperCase() === t.trim().toUpperCase());
+    if (u) { pitido(true); elegirUbic(u); } else { pitido(false); $('uBuscar').value = t.trim().toUpperCase(); pintarUbicaciones(); toast('Ubicación no está en la lista', 'error'); }
+  }, 'Apunte a la etiqueta de la ubicación');
+  $('uEditar').onclick = () => { editandoUbic = true; pintarUbicaciones(); };
+  $('uListo').onclick = () => { editandoUbic = false; pintarUbicaciones(); };
+  ['gEst', 'gNiv', 'gLetra'].forEach((id) => ($(id).oninput = vistaGenerar));
+  $('gCrear').onclick = async () => {
+    const l = generarLista();
+    const nuevas = l.filter((n) => !ubicaciones.some((x) => x.toUpperCase() === n));
+    if (!nuevas.length) return toast('Esas ubicaciones ya existen');
+    if (!await confirmar('Crear ubicaciones', `Se crean <b>${nuevas.length}</b>: ${esc(nuevas.slice(0, 12).join(', '))}${nuevas.length > 12 ? '…' : ''}`)) return;
+    agregarUbics(nuevas); toast(`✔ ${nuevas.length} ubicaciones creadas`, 'ok'); pintarUbicaciones();
+  };
+  $('uAgregar').onclick = () => {
+    const n = $('uNueva').value.trim(); if (!n) return;
+    if (agregarUbics([n])) { toast('✔ ' + n.toUpperCase() + ' agregada', 'ok'); $('uNueva').value = ''; pintarUbicaciones(); }
+    else toast('Ya existe', 'error');
+  };
+
+  $('bEscanear').onclick = () => abrirCamara(leerCodigo);
+  $('camCerrar').onclick = cerrarCamara;
+  $('bBuscar').onclick = () => leerCodigo($('qBuscar').value, false);
+  $('qBuscar').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); leerCodigo($('qBuscar').value, false); } };
+  $('qBuscar').oninput = () => {
+    const t = $('qBuscar').value.trim();
+    if (t.length >= 3 && /\D/.test(t)) pintarResultados(buscarProductos(t), null); else $('resultados').innerHTML = '';
+  };
+  document.querySelectorAll('.tipos button').forEach((b) => (b.onclick = () => ponerTipo(b.dataset.tipo)));
+  $('tCant').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); guardarLectura(); } };
+  $('bGuardar').onclick = guardarLectura;
+  $('bCancelar').onclick = cerrarTarjeta;
+
+  $('lFiltro').oninput = pintarLecturas;
+  $('bRespaldo').onclick = respaldoCSV;
+
+  window.addEventListener('online', () => estado());
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) estado(); });
+  setInterval(() => { if (!document.hidden && pendientes()) enviar(); }, 8000);
+  setInterval(() => { if (!document.hidden && inv) estado(); }, 40000);
+  window.addEventListener('beforeunload', (e) => { if (pendientes() && !navigator.onLine) { e.preventDefault(); e.returnValue = ''; } });
+}
+
+// ------------------------------------------------------------------ inicio
+function iniciar() {
+  eventos();
+  const deLink = leerLinkConfig();
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  pintarSync();
+  if (!cfg.url || !cfg.nombre) { ir('pConfig'); if (deLink) { $('cMsg').textContent = 'Servidor configurado. Escriba su nombre y toque CONECTAR.'; $('cMsg').className = 'msg ok'; } return; }
+  if (!cfg.inv) return ir('pInv');
+  cargarLocal();
+  if (inv && cat.items.length) { ir(ubicActual ? 'pConteo' : 'pUbic'); estado(); }
+  else abrirInventario(cfg.inv);
+}
+iniciar();

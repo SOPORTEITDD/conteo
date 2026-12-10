@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1F3864">
+<title>Conteo de inventario</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icono-192.png">
+<link rel="stylesheet" href="estilo.css">
+</head>
+<body>
+
+<header id="barra">
+  <button id="bUbic" class="ubic" type="button" hidden>📍 <span id="tUbic">—</span></button>
+  <div id="titulo">Conteo de inventario</div>
+  <div id="sync" title="Sincronización"><span id="pSync" class="punto"></span><span id="tSync"></span></div>
+  <button id="bMenu" class="icono" type="button" aria-label="Menú">☰</button>
+</header>
+<div id="bandaRonda" hidden></div>
+
+<main>
+  <!-- 1. CONFIGURACIÓN -->
+  <section id="pConfig" class="pantalla" hidden>
+    <h1>Configurar este celular</h1>
+    <p class="nota">Lo normal es abrir el <b>link que manda el auditor</b> por WhatsApp: llena estos datos solo.</p>
+    <label>Su nombre (quién cuenta)
+      <input id="cNombre" autocomplete="name" placeholder="Ej.: María López"></label>
+    <label>Dirección del servidor
+      <input id="cUrl" inputmode="url" placeholder="https://script.google.com/macros/s/…/exec"></label>
+    <label>Clave
+      <input id="cClave" inputmode="numeric" placeholder="La clave del inventario"></label>
+    <button id="bGuardarCfg" class="grande verde" type="button">CONECTAR</button>
+    <p id="cMsg" class="msg"></p>
+  </section>
+
+  <!-- 2. INVENTARIO -->
+  <section id="pInv" class="pantalla" hidden>
+    <h1>¿Qué inventario va a contar?</h1>
+    <div id="listaInv" class="lista"></div>
+    <button id="bRecargarInv" class="secundario" type="button">↻ Actualizar lista</button>
+    <p id="iMsg" class="msg"></p>
+  </section>
+
+  <!-- 3. UBICACIÓN -->
+  <section id="pUbic" class="pantalla" hidden>
+    <h1 id="uTitulo">¿En qué ubicación está?</h1>
+    <div class="fila">
+      <input id="uBuscar" placeholder="Buscar o escribir ubicación (ej. A1)" autocapitalize="characters">
+      <button id="uCam" class="icono grande-ico" type="button" aria-label="Leer etiqueta de ubicación">📷</button>
+    </div>
+    <div id="gridUbic" class="grid"></div>
+    <p id="uVacio" class="nota" hidden>Todavía no hay ubicaciones para esta sucursal. Toque «Editar ubicaciones» para crearlas.</p>
+    <button id="uEditar" class="secundario" type="button">✎ Editar ubicaciones</button>
+
+    <div id="uEdicion" class="caja" hidden>
+      <h2>Editar ubicaciones</h2>
+      <p class="nota">Cualquier cambio se comparte con todos los celulares de la sucursal.</p>
+      <h3>Generar estantes</h3>
+      <div class="fila3">
+        <label>Estantes<input id="gEst" type="number" inputmode="numeric" min="1" max="26" value="5"></label>
+        <label>Niveles<input id="gNiv" type="number" inputmode="numeric" min="1" max="20" value="4"></label>
+        <label>Desde letra<input id="gLetra" maxlength="1" value="A" autocapitalize="characters"></label>
+      </div>
+      <p id="gVista" class="nota"></p>
+      <button id="gCrear" class="verde" type="button">Crear estas ubicaciones</button>
+      <h3>Agregar una</h3>
+      <div class="fila">
+        <input id="uNueva" placeholder="Ej.: F1, BODEGA 2, VITRINA" autocapitalize="characters">
+        <button id="uAgregar" class="verde" type="button">Agregar</button>
+      </div>
+      <h3>Cambiar nombre o borrar</h3>
+      <p class="nota">Toque una ubicación de la lista de arriba mientras este cuadro está abierto.</p>
+      <button id="uListo" class="secundario" type="button">Terminar edición</button>
+    </div>
+  </section>
+
+  <!-- 4. CONTEO -->
+  <section id="pConteo" class="pantalla" hidden>
+    <div id="progreso" class="progreso"><div id="progBarra"></div><span id="progTxt"></span></div>
+
+    <div id="zonaLeer">
+      <button id="bEscanear" class="enorme" type="button">📷 ESCANEAR PRODUCTO</button>
+      <div class="fila">
+        <input id="qBuscar" placeholder="O escriba código / nombre" autocomplete="off" enterkeyhint="search">
+        <button id="bBuscar" class="icono grande-ico" type="button" aria-label="Buscar">🔍</button>
+      </div>
+      <div id="resultados" class="lista"></div>
+    </div>
+
+    <div id="tarjeta" class="tarjeta" hidden>
+      <div id="tVincular" class="aviso" hidden></div>
+      <div class="cod">Código <b id="tCod"></b> <span id="tNuevo" class="etq rojo" hidden>NO ESTÁ EN SAP</span></div>
+      <div id="tDesc" class="desc"></div>
+      <div id="tAqui" class="aqui" hidden></div>
+      <div id="tRec" class="aviso" hidden></div>
+      <div class="tipos" role="radiogroup">
+        <button type="button" data-tipo="CONTEO" class="activo">Conteo</button>
+        <button type="button" data-tipo="AVERIA">Avería</button>
+        <button type="button" data-tipo="MUESTRA">Muestra</button>
+      </div>
+      <label class="lcant">Cantidad
+        <input id="tCant" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="0"></label>
+      <label id="lCom" hidden>Comentario
+        <input id="tCom" placeholder="Ej.: empaque roto, mojado…"></label>
+      <div class="fila">
+        <button id="bCancelar" class="secundario" type="button">Cancelar</button>
+        <button id="bGuardar" class="grande verde" type="button">GUARDAR</button>
+      </div>
+    </div>
+
+    <h2 class="sub">En esta ubicación <span id="aquiTot" class="nota"></span></h2>
+    <div id="listaAqui" class="lista compacta"></div>
+  </section>
+
+  <!-- 5. MIS LECTURAS -->
+  <section id="pLect" class="pantalla" hidden>
+    <h1>Mis lecturas</h1>
+    <p class="nota">Lo que se contó en este celular. «Anular» la quita del conteo en todos lados.</p>
+    <input id="lFiltro" placeholder="Filtrar por ubicación, código o nombre">
+    <div id="listaLect" class="lista compacta"></div>
+    <button id="bRespaldo" class="secundario" type="button">⬇ Descargar respaldo (CSV)</button>
+  </section>
+
+  <!-- 6. RECONTEO -->
+  <section id="pRec" class="pantalla" hidden>
+    <h1>Lista de reconteo</h1>
+    <p class="nota">Estos productos tienen diferencia. Vuelva a contarlos en <b>todas</b> sus ubicaciones.</p>
+    <div id="listaRec" class="lista compacta"></div>
+  </section>
+</main>
+
+<!-- MENÚ -->
+<div id="menu" class="velo" hidden>
+  <nav class="panel">
+    <div id="mInfo" class="nota"></div>
+    <button type="button" data-ir="pConteo">📦 Contar</button>
+    <button type="button" data-ir="pUbic">📍 Cambiar ubicación</button>
+    <button type="button" data-ir="pLect">🧾 Mis lecturas</button>
+    <button type="button" data-ir="pRec" id="mRec" hidden>🔁 Lista de reconteo</button>
+    <button type="button" id="mSync">↻ Sincronizar ahora</button>
+    <label class="interruptor"><input type="checkbox" id="optAuto"> Abrir la cámara sola después de guardar</label>
+    <label class="interruptor"><input type="checkbox" id="optLector"> Uso lector externo (Bluetooth)</label>
+    <button type="button" id="mCompartir">📤 Pasar configuración a otro celular</button>
+    <button type="button" data-ir="pInv">🗂 Cambiar de inventario</button>
+    <button type="button" data-ir="pConfig">⚙ Configuración</button>
+    <button type="button" id="mCerrar" class="secundario">Cerrar menú</button>
+  </nav>
+</div>
+
+<!-- DIÁLOGO -->
+<div id="dlg" class="velo" hidden>
+  <div class="panel dialogo">
+    <h2 id="dTit"></h2>
+    <div id="dTxt"></div>
+    <input id="dInp" hidden>
+    <div id="dBtns" class="col"></div>
+  </div>
+</div>
+
+<!-- CÁMARA -->
+<div id="cam" class="camara" hidden>
+  <video id="video" playsinline muted></video>
+  <div class="mira"></div>
+  <div id="camTxt" class="camtxt">Apunte al código de barras</div>
+  <div class="cambtns">
+    <button id="camLuz" type="button" class="icono" hidden>🔦</button>
+    <button id="camCerrar" type="button" class="secundario">Cerrar</button>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>
