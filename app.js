@@ -74,7 +74,17 @@ const confirmar = (tit, html, si = 'Sí', no = 'No') =>
   dialogo(tit, html, [{ t: si, v: true, c: 'verde' }, { t: no, v: false }]);
 
 // ------------------------------------------------------------------ servidor
+// Google a veces deja una petición sin contestar: se corta pronto y se reintenta.
+// Todas las acciones se pueden repetir sin riesgo (el servidor ignora lecturas con UID repetido).
 async function api(accion, datos = {}, tiempo = 30000) {
+  const esperas = [Math.min(15000, tiempo), Math.min(20000, tiempo), tiempo];
+  for (let n = 0; ; n++) {
+    try { return await api1(accion, datos, esperas[n]); }
+    catch (e) { if (e.servidor || n === esperas.length - 1) throw e; }
+  }
+}
+
+async function api1(accion, datos, tiempo) {
   if (!cfg.url) throw new Error('Falta configurar el servidor');
   const ctrl = new AbortController(); const h = setTimeout(() => ctrl.abort(), tiempo);
   try {

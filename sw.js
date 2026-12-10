@@ -1,6 +1,6 @@
 // Guarda la app en el celular para que abra aunque no haya internet.
 // Al publicar una versión nueva, cambie el número de VERSION.
-const VERSION = 'conteo-v1.0';
+const VERSION = 'conteo-v1.1';
 const ARCHIVOS = ['./', 'index.html', 'app.js', 'estilo.css', 'manifest.webmanifest', 'icono-192.png', 'icono-512.png'];
 
 self.addEventListener('install', (e) => {
