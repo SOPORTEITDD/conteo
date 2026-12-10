@@ -3,7 +3,7 @@
  */
 'use strict';
 
-const VERSION_APP = '1.1';
+const VERSION_APP = '1.2';
 const $ = (id) => document.getElementById(id);
 const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -22,6 +22,7 @@ let ubicaciones = [];
 let ubicActual = '';
 let cola = [];             // lecturas de ESTE celular
 let ops = [];              // cambios de ubicaciones / vínculos por enviar
+let anulExt = [];          // lecturas de OTROS celulares anuladas desde aquí al corregir: [{uid, enviado}]
 let aquiServidor = [];     // lo que ya hay en la ubicación actual (todos los celulares)
 let reconteo = [], recontados = new Set();
 let contadosServidor = new Set();
@@ -218,11 +219,12 @@ function cargarLocal() {
   ubicaciones = LS.get(claveInv('ubic'), []);
   cola = LS.get(claveInv('cola'), []);
   ops = LS.get(claveInv('ops'), []);
+  anulExt = LS.get(claveInv('anulExt'), []);
   ubicActual = LS.get(claveInv('ubicActual'), '');
   reconteo = LS.get(claveInv('rec'), []);
   armarMapa();
 }
-function guardarCola() { LS.set(claveInv('cola'), cola); LS.set(claveInv('ops'), ops); pintarSync(); }
+function guardarCola() { LS.set(claveInv('cola'), cola); LS.set(claveInv('ops'), ops); LS.set(claveInv('anulExt'), anulExt); pintarSync(); }
 
 function armarMapa() {
   mapa = new Map();
@@ -236,7 +238,7 @@ function armarMapa() {
 }
 
 // ------------------------------------------------------------------ sincronización
-const pendientes = () => cola.filter((r) => (r.anulado ? !r.anulEnviado : !r.enviado)).length + ops.length;
+const pendientes = () => cola.filter((r) => (r.anulado ? !r.anulEnviado : !r.enviado)).length + ops.length + anulExt.filter((a) => !a.enviado).length;
 
 async function enviar() {
   if (enviando || !cfg.inv || !cfg.url) return;
@@ -246,6 +248,7 @@ async function enviar() {
     if (r.anulado) { if (!r.anulEnviado) lote.push({ uid: r.uid, anular: true }); }
     else if (!r.enviado) lote.push(r);
   }
+  for (const a of anulExt) { if (lote.length >= 150) break; if (!a.enviado) lote.push({ uid: a.uid, anular: true }); }
   const misOps = ops.slice(0, 50);
   if (!lote.length && !misOps.length) return;
   enviando = true; pintarSync();
@@ -253,6 +256,7 @@ async function enviar() {
     const r = await api('lote', { inv: cfg.inv, registros: lote, ops: misOps });
     const ok = new Set(r.recibidos || []);
     cola.forEach((x) => { if (ok.has(x.uid)) { if (x.anulado) x.anulEnviado = true; else x.enviado = true; } });
+    anulExt.forEach((a) => { if (ok.has(a.uid)) a.enviado = true; });
     ops = ops.slice(misOps.length);
     errorSync = ''; ultimoOk = Date.now();
     guardarCola();
@@ -550,28 +554,92 @@ async function guardarLectura() {
   if (cfg.auto && !cfg.lector) setTimeout(() => abrirCamara(leerCodigo), 400);
 }
 
-/** Totales de la ubicación actual: servidor + lecturas locales que el servidor todavía no tiene. */
+/** Momento en que se registró una lectura: va dentro del uid (CEL-XXXXX-<ms en base 36>-<azar>). */
+function tsDe(uid) {
+  const p = String(uid || '').split('-');
+  const n = p.length >= 2 ? parseInt(p[p.length - 2], 36) : NaN;
+  return isFinite(n) ? n : 0;
+}
+
+/** Totales de la ubicación actual: servidor + lecturas locales que el servidor todavía no tiene.
+ *  Cada total lleva los uid que lo forman (para poder corregirlo) y la hora de la última lectura. */
 function totalesAqui() {
   const m = new Map();
   const enServidor = new Set();
+  const anul = new Set(cola.filter((r) => r.anulado).map((r) => r.uid).concat(anulExt.map((a) => a.uid)));
+  const local = new Map(cola.map((r) => [r.uid, r]));
   aquiServidor.forEach(([cod, t, cant, quien, ronda, uids, desc]) => {
-    (uids || []).forEach((u) => enServidor.add(u));
+    uids = uids || [];
+    uids.forEach((u) => enServidor.add(u));
     const k = cod + '|' + t + '|' + ronda;
-    m.set(k, { cod, tipo: t, cant: Number(cant), quien, ronda, desc });
+    const vivos = uids.filter((u) => !anul.has(u));
+    const a = { cod, tipo: t, cant: Number(cant), quien, ronda, desc, uids: vivos, ts: Math.max(0, ...vivos.map(tsDe)) };
+    if (uids.length && !vivos.length) { a.cant = 0; a.quien = ''; a.restado = true; }   // corregido/borrado: el servidor aún no lo sabe
+    else uids.forEach((u) => { const r = local.get(u); if (r && r.anulado) { a.cant -= r.cant; a.restado = true; } });
+    m.set(k, a);
   });
   cola.forEach((r) => {
-    if (r.ubic !== ubicActual) return;
+    if (r.ubic !== ubicActual || r.anulado || enServidor.has(r.uid)) return;
     const k = r.cod + '|' + r.tipo + '|' + r.ronda;
-    if (r.anulado) {
-      if (enServidor.has(r.uid) && m.has(k)) { m.get(k).cant -= r.cant; m.get(k).restado = true; }   // anulada pero el servidor aún no lo sabe
-      return;
-    }
-    if (enServidor.has(r.uid)) return;
-    if (!m.has(k)) m.set(k, { cod: r.cod, tipo: r.tipo, cant: 0, quien: '', ronda: r.ronda, desc: r.desc });
-    const a = m.get(k); a.cant += r.cant;
+    if (!m.has(k)) m.set(k, { cod: r.cod, tipo: r.tipo, cant: 0, quien: '', ronda: r.ronda, desc: r.desc, uids: [], ts: 0 });
+    const a = m.get(k); a.cant += r.cant; a.uids.push(r.uid); a.ts = Math.max(a.ts, tsDe(r.uid));
     if (!a.quien.includes(cfg.nombre)) a.quien = a.quien ? a.quien + ', ' + cfg.nombre : cfg.nombre;
   });
-  return [...m.values()].filter((a) => !(a.restado && Math.abs(a.cant) < 1e-9));
+  return [...m.values()].filter((a) => a.uids.length && !(a.restado && Math.abs(a.cant) < 1e-9));
+}
+
+/** Anula todas las lecturas de un total (de este celular o de otros). */
+function anularTotal(a) {
+  const mias = new Map(cola.map((r) => [r.uid, r]));
+  a.uids.forEach((u) => {
+    const r = mias.get(u);
+    if (r) { if (!r.anulado) { r.anulado = true; r.anulEnviado = false; } }
+    else if (!anulExt.some((x) => x.uid === u)) anulExt.push({ uid: u, enviado: false });
+  });
+}
+
+/** Registra una lectura nueva (usada al corregir). */
+function nuevaLectura(a, ubic, cant, com) {
+  const via = mapa.get(claveCod(a.cod))?.via;
+  cola.push({ uid: uid(), fh: ahora(), contador: cfg.nombre, disp: cfg.disp, ubic, cod: a.cod, desc: a.desc,
+    cant, tipo: a.tipo, com: a.tipo === 'CONTEO' ? '' : com, ronda: a.ronda, nuevo: via === 'nuevo', barra: '', enviado: false });
+}
+
+async function corregir(a) {
+  const nombreTipo = a.tipo === 'CONTEO' ? '' : ` (${a.tipo.toLowerCase()})`;
+  const otros = a.quien && a.quien.split(', ').some((q) => q !== cfg.nombre) ? `<br><span class="mini">Contado por: ${esc(a.quien)}</span>` : '';
+  const v = await dialogo('Corregir', `<b>${esc(a.cod)}</b> ${esc(a.desc)}<br>En <b>${esc(ubicActual)}</b>: <b>${fmt(a.cant)}</b>${nombreTipo}${otros}`,
+    [{ t: '✏ Cambiar cantidad', v: 'cant', c: 'verde' }, { t: '📍 Cambiar ubicación', v: 'ubic' }, { t: '🗑 Borrar', v: 'del', c: 'rojo' }, { t: 'Cancelar', v: null }]);
+  if (!v) return;
+  const com = (cola.find((r) => a.uids.includes(r.uid) && r.com) || {}).com || '';
+  if (v === 'cant') {
+    const r = await dialogo('Cantidad correcta', `<b>${esc(a.desc)}</b> en ${esc(ubicActual)}.<br>Escriba la cantidad TOTAL correcta (reemplaza a ${fmt(a.cant)}):`,
+      [{ t: 'Guardar', v: true, c: 'verde' }, { t: 'Cancelar', v: false }], { valor: String(a.cant), modo: 'decimal' });
+    if (!r.v) return;
+    const n = Number(r.txt.replace(',', '.'));
+    if (r.txt === '' || !isFinite(n) || n < 0) return toast('Cantidad no válida', 'error');
+    if (Math.abs(n - a.cant) < 1e-9) return;
+    anularTotal(a); nuevaLectura(a, ubicActual, n, com);
+    toast(`✔ Corregido: ${fmt(n)} — ${a.desc.slice(0, 30)}`, 'ok');
+  } else if (v === 'ubic') {
+    const r = await dialogo('Cambiar ubicación', `Mover <b>${fmt(a.cant)}</b> de ${esc(a.desc)}<br>de <b>${esc(ubicActual)}</b> a:`,
+      [{ t: 'Mover', v: true, c: 'verde' }, { t: 'Cancelar', v: false }], { ph: 'Ej.: B2' });
+    if (!r.v) return;
+    const dest = r.txt.trim().toUpperCase();
+    if (!dest || dest === ubicActual.toUpperCase()) return;
+    let u = ubicaciones.find((x) => x.toUpperCase() === dest);
+    if (!u) {
+      if (!await confirmar('Ubicación nueva', `La ubicación <b>${esc(dest)}</b> no existe. ¿Crearla y mover ahí?`)) return;
+      agregarUbics([dest]); u = dest;
+    }
+    anularTotal(a); nuevaLectura(a, u, a.cant, com);
+    toast(`✔ Movido a ${u}`, 'ok');
+  } else {
+    if (!await confirmar('Borrar', `¿Borrar <b>${fmt(a.cant)}</b> de ${esc(a.desc)} en ${esc(ubicActual)}?`, 'Borrar', 'No')) return;
+    anularTotal(a);
+    toast('Borrado');
+  }
+  guardarCola(); pintarConteo(); pintarRonda(); enviar();
 }
 
 function descDe(cod) { const p = mapa.get(claveCod(cod)); return p ? p.desc : ''; }
@@ -589,11 +657,13 @@ function pintarConteo() {
   $('progBarra').style.width = pct + '%';
   $('progTxt').textContent = `${cont} de ${total} productos con conteo (${pct} %)`;
   // en esta ubicación
-  const lista = totalesAqui().map((a) => Object.assign(a, { desc: descDe(a.cod) || a.desc || '' })).sort((a, b) => a.desc.localeCompare(b.desc));
+  // el último registrado arriba
+  const lista = totalesAqui().map((a) => Object.assign(a, { desc: descDe(a.cod) || a.desc || '' })).sort((a, b) => b.ts - a.ts || a.desc.localeCompare(b.desc));
   const c = $('listaAqui'); c.innerHTML = '';
   if (!lista.length) c.innerHTML = '<p class="nota">Todavía no hay nada contado aquí.</p>';
+  else c.insertAdjacentHTML('beforeend', '<p class="nota">Toque un producto para corregir la cantidad, cambiarlo de ubicación o borrarlo.</p>');
   lista.forEach((a) => {
-    const d = document.createElement('div'); d.className = 'item';
+    const d = document.createElement('div'); d.className = 'item tocable'; d.onclick = () => corregir(a);
     const etq = a.tipo === 'AVERIA' ? '<span class="etq rojo">AVERÍA</span> ' : a.tipo === 'MUESTRA' ? '<span class="etq nar">MUESTRA</span> ' : '';
     d.innerHTML = `<div class="crece">${etq}${a.ronda > 1 ? '<span class="etq verde">R' + a.ronda + '</span> ' : ''}<b>${esc(a.cod)}</b> ${esc(a.desc)}${mapa.get(claveCod(a.cod))?.via === 'sap' || mapa.get(claveCod(a.cod))?.via === 'vinculo' ? '' : ' <span class="etq rojo">NO SAP</span>'}<div class="mini">${esc(a.quien)}</div></div><div class="cant">${fmt(a.cant)}</div>`;
     c.appendChild(d);
