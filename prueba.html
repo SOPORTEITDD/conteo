@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prueba de conexión</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #f2f4f8; color: #1d2433; }
+  header { background: #1f3864; color: #fff; padding: 14px 16px; font-weight: 600; }
+  main { padding: 16px; max-width: 520px; margin: auto; }
+  button { width: 100%; padding: 16px; font-size: 18px; font-weight: 700; border: 0; border-radius: 10px;
+           background: #0b8a45; color: #fff; }
+  button:disabled { background: #9aa5b8; }
+  ol { padding-left: 22px; font-size: 16px; line-height: 1.7; }
+  .ok { color: #0b8a45; } .mal { color: #c0262d; font-weight: 600; }
+  #res { font-size: 18px; margin-top: 14px; padding: 12px; border-radius: 10px; background: #fff; }
+  .nota { font-size: 14px; color: #5a6478; }
+</style>
+</head>
+<body>
+<header>Prueba de conexión con el servidor</header>
+<main>
+  <p class="nota" id="info"></p>
+  <button id="b">PROBAR 10 VECES</button>
+  <ol id="lista"></ol>
+  <div id="res" hidden></div>
+  <p class="nota"><a href="./">Volver a la app de conteo</a></p>
+</main>
+<script>
+// Usa la configuración que dejó la app de conteo en este celular (no guarda ni envía nada más).
+let cfg = {};
+try { cfg = JSON.parse(localStorage.getItem('cfg') || '{}'); } catch (e) {}
+const info = document.getElementById('info'), b = document.getElementById('b');
+const lista = document.getElementById('lista'), res = document.getElementById('res');
+const red = navigator.connection && navigator.connection.type ? ' Red detectada: ' + navigator.connection.type + '.' : '';
+if (!cfg.url) { info.textContent = 'Primero abra el link que manda el auditor y toque CONECTAR. Luego vuelva a esta página.'; b.disabled = true; }
+else info.textContent = 'Mide cuánto tarda el servidor en contestar. Anote si está en WiFi o en datos móviles.' + red;
+
+async function una() {
+  const ctrl = new AbortController(), h = setTimeout(() => ctrl.abort(), 15000), t = performance.now();
+  try {
+    const r = await fetch(cfg.url, { method: 'POST', redirect: 'follow', signal: ctrl.signal, cache: 'no-store',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ accion: 'ping', clave: cfg.clave }) });
+    const j = await r.json();
+    return { ok: !!j.ok, ms: performance.now() - t, txt: j.ok ? '' : (j.error || 'error') };
+  } catch (e) {
+    return { ok: false, ms: performance.now() - t, txt: e.name === 'AbortError' ? 'NO CONTESTÓ en 15 s' : 'sin conexión' };
+  } finally { clearTimeout(h); }
+}
+
+b.onclick = async () => {
+  b.disabled = true; lista.innerHTML = ''; res.hidden = true;
+  const tiempos = []; let malas = 0;
+  for (let i = 1; i <= 10; i++) {
+    b.textContent = 'Probando ' + i + ' de 10…';
+    const r = await una(), li = document.createElement('li');
+    const s = (r.ms / 1000).toFixed(1) + ' s';
+    if (r.ok) { tiempos.push(r.ms); li.innerHTML = '<span class="ok">✔ ' + s + '</span>'; }
+    else { malas++; li.innerHTML = '<span class="mal">✘ ' + r.txt + ' (' + s + ')</span>'; }
+    lista.appendChild(li);
+  }
+  const prom = tiempos.length ? (tiempos.reduce((a, c) => a + c, 0) / tiempos.length / 1000).toFixed(1) : '-';
+  res.hidden = false;
+  res.innerHTML = 'Resultado: <b>' + tiempos.length + ' de 10</b> bien, promedio ' + prom + ' s.<br>' +
+    (malas ? '<span class="mal">' + malas + ' no contestaron.</span>' : '<span class="ok">Ninguna se quedó colgada.</span>');
+  b.textContent = 'PROBAR OTRA VEZ'; b.disabled = false;
+};
+</script>
+</body>
+</html>
