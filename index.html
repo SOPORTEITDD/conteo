@@ -40,6 +40,26 @@
     <div id="listaInv" class="lista"></div>
     <button id="bRecargarInv" class="secundario" type="button">↻ Actualizar lista</button>
     <p id="iMsg" class="msg"></p>
+    <button type="button" data-ir="pActas" class="secundario">✍ Firmar acta de inventario</button>
+  </section>
+
+  <!-- 7. ACTAS: lista -->
+  <section id="pActas" class="pantalla" hidden>
+    <h1>Firmar acta de inventario</h1>
+    <p class="nota">El auditor envía el acta desde el Excel. Elija la de su sucursal.</p>
+    <div id="listaActas" class="lista"></div>
+    <button id="bRecargarActas" class="secundario" type="button">↻ Actualizar lista</button>
+  </section>
+
+  <!-- 8. ACTA: detalle y firmas -->
+  <section id="pActa" class="pantalla" hidden>
+    <h1>Acta de finalización</h1>
+    <div id="actaDatos" class="caja"></div>
+    <div id="actaListas"></div>
+    <h2>Participantes</h2>
+    <p class="nota">Cada persona toca su nombre y firma con el dedo.</p>
+    <div id="actaPart" class="lista"></div>
+    <button id="bRecargarActa" class="secundario" type="button">↻ Actualizar</button>
   </section>
 
   <!-- 3. UBICACIÓN -->
@@ -143,6 +163,7 @@
     <label class="interruptor"><input type="checkbox" id="optLector"> Uso lector externo (Bluetooth)</label>
     <button type="button" id="mCompartir">📤 Pasar configuración a otro celular</button>
     <button type="button" data-ir="pInv">🗂 Cambiar de inventario</button>
+    <button type="button" data-ir="pActas">✍ Firmar acta</button>
     <button type="button" data-ir="pConfig">⚙ Configuración</button>
     <button type="button" id="mCerrar" class="secundario">Cerrar menú</button>
   </nav>
@@ -166,6 +187,20 @@
   <div class="cambtns">
     <button id="camLuz" type="button" class="icono" hidden>🔦</button>
     <button id="camCerrar" type="button" class="secundario">Cerrar</button>
+  </div>
+</div>
+
+<!-- FIRMA -->
+<div id="firma" class="velo" hidden>
+  <div class="panel firmapanel">
+    <h2 id="fNombre"></h2>
+    <div id="fCargo" class="nota"></div>
+    <div class="lienzo"><canvas id="fLienzo"></canvas><div class="linea">Firme aquí con el dedo</div></div>
+    <div class="fila">
+      <button id="fBorrar" class="secundario" type="button">Borrar</button>
+      <button id="fCancelar" class="secundario" type="button">Cancelar</button>
+    </div>
+    <button id="fGuardar" class="grande verde" type="button">GUARDAR FIRMA</button>
   </div>
 </div>
 

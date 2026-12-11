@@ -3,7 +3,7 @@
  */
 'use strict';
 
-const VERSION_APP = '1.3';
+const VERSION_APP = '1.4';
 const $ = (id) => document.getElementById(id);
 const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -109,8 +109,9 @@ async function api1(accion, datos, tiempo) {
 function ir(id) {
   document.querySelectorAll('.pantalla').forEach((s) => (s.hidden = s.id !== id));
   $('menu').hidden = true;
-  $('bUbic').hidden = !(inv && ubicActual) || id === 'pConfig' || id === 'pInv';
+  $('bUbic').hidden = !(inv && ubicActual) || ['pConfig', 'pInv', 'pActas', 'pActa'].includes(id);
   pintarTitulo();
+  if (id === 'pActas') cargarActas();
   if (id === 'pConfig') pintarConfig();
   if (id === 'pInv') cargarInventarios();
   if (id === 'pUbic') pintarUbicaciones();
@@ -718,6 +719,117 @@ function pintarReconteo() {
   });
 }
 
+// ------------------------------------------------------------------ 7. acta de finalización: firmas
+let acta = null;
+
+async function cargarActas() {
+  const c = $('listaActas');
+  c.innerHTML = '<p class="nota">Buscando actas…</p>';
+  try {
+    const r = await api('actas');
+    if (!r.actas.length) { c.innerHTML = '<p class="nota">No hay actas para firmar. El auditor debe presionar «PEDIR FIRMAS» en el Excel.</p>'; return; }
+    c.innerHTML = '';
+    r.actas.forEach((a) => {
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'item';
+      const listo = a.firmadas >= a.participantes;
+      b.innerHTML = `<b>${esc(a.sucursal)}</b> — ${esc(a.fecha)}<br><span class="mini">${a.firmadas} de ${a.participantes} firmas${listo ? ' ✔ completa' : ''}</span>`;
+      b.onclick = () => abrirActa(a.id);
+      c.appendChild(b);
+    });
+  } catch (e) { c.innerHTML = `<p class="msg error">✘ ${esc(e.message)}</p>`; }
+}
+
+async function abrirActa(id) {
+  ir('pActa');
+  $('actaDatos').innerHTML = '<p class="nota">⏳ Abriendo el acta… puede tardar hasta un minuto.</p>';
+  $('actaListas').innerHTML = ''; $('actaPart').innerHTML = '';
+  try {
+    const r = await api('acta', { inv: id });
+    acta = r.acta; pintarActa();
+  } catch (e) { $('actaDatos').innerHTML = `<p class="msg error">✘ ${esc(e.message)}</p>`; }
+}
+
+function pintarActa() {
+  if (!acta) return;
+  const d = acta.datos;
+  const fila = (k, v) => (v ? `<div><span class="nota">${k}:</span> <b>${esc(v)}</b></div>` : '');
+  $('actaDatos').innerHTML = fila('Sucursal', d.sucursal) + fila('Fecha', d.fecha) + fila('Hora de finalización', d.hora_fin) +
+    fila('Proceso', d.proceso) + fila('Total de ítems inventariados', d.total) + fila('Diferencias encontradas', d.diferencias) +
+    (d.observaciones ? `<div class="nota">Observaciones: ${esc(d.observaciones)}</div>` : '');
+  const lista = (titulo, l) => {
+    if (!l.length) return '';
+    const filas = l.map(([c, de, n]) => `<div class="item"><div class="crece"><span class="codigo">${esc(c)}</span><span class="desc">${esc(de)}</span></div><div class="cant">${esc(n)}</div></div>`).join('');
+    return `<details class="caja"><summary><b>${titulo}</b> (${l.length})</summary><div class="lista compacta">${filas}</div></details>`;
+  };
+  $('actaListas').innerHTML = lista('Faltantes injustificados', acta.fi) + lista('Faltantes justificados', acta.fj) + lista('Sobrantes', acta.so);
+  const c = $('actaPart'); c.innerHTML = '';
+  acta.participantes.forEach((p) => {
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'item' + (p.firmado ? ' ok' : '');
+    const est = p.firmado ? `✔ Firmó ${esc(p.fh.slice(0, 16))}` : p.vieja ? '⚠ El acta cambió: debe firmar de nuevo' : 'Toque para firmar';
+    b.innerHTML = `<div class="crece"><b>${esc(p.nombre)}</b><div class="mini">${esc(p.cargo)}</div><div class="mini">${est}</div></div>`;
+    b.onclick = () => pedirFirma(p);
+    c.appendChild(b);
+  });
+}
+
+async function pedirFirma(p) {
+  if (p.firmado && !await confirmar('Ya firmó', `<b>${esc(p.nombre)}</b> ya firmó esta acta. ¿Firmar de nuevo (reemplaza la firma)?`)) return;
+  if (!await confirmar('Firmar acta', `Yo, <b>${esc(p.nombre)}</b> (${esc(p.cargo)}), revisé el acta de <b>${esc(acta.datos.sucursal)}</b> del ${esc(acta.datos.fecha)} y estoy de acuerdo con su contenido.`, 'Sí, voy a firmar', 'Cancelar')) return;
+  const img = await capturarFirma(p);
+  if (!img) return;
+  toast('Enviando firma…', '', 60000);
+  try {
+    await api('firmar', { inv: acta.id, version: acta.version, nombre: p.nombre, img, fh: ahora(), disp: cfg.disp }, 30000);
+    toast('✔ Firma guardada: ' + p.nombre, 'ok', 3000);
+    const r = await api('acta', { inv: acta.id }); acta = r.acta; pintarActa();
+  } catch (e) {
+    toast('✘ ' + e.message, 'error', 6000);
+    if (e.servidor && /cambió/.test(e.message)) abrirActa(acta.id);
+  }
+}
+
+/** Abre el recuadro para firmar. Devuelve la firma como PNG (data URL) recortada, o null si cancela. */
+function capturarFirma(p) {
+  return new Promise((resolver) => {
+    $('fNombre').textContent = p.nombre; $('fCargo').textContent = p.cargo;
+    $('firma').hidden = false;
+    const cv = $('fLienzo'), ctx = cv.getContext('2d');
+    const esc2 = Math.min(window.devicePixelRatio || 1, 2);
+    const ancho = cv.clientWidth, alto = cv.clientHeight;
+    cv.width = Math.round(ancho * esc2); cv.height = Math.round(alto * esc2);
+    ctx.setTransform(esc2, 0, 0, esc2, 0, 0);
+    ctx.lineWidth = 2.6; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = '#0b1f4d';
+    let caja = null, dibujando = false, ult = null;
+    const pos = (e) => { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+    const marcar = (q) => { caja = caja ? { x0: Math.min(caja.x0, q.x), y0: Math.min(caja.y0, q.y), x1: Math.max(caja.x1, q.x), y1: Math.max(caja.y1, q.y) } : { x0: q.x, y0: q.y, x1: q.x, y1: q.y }; };
+    cv.onpointerdown = (e) => { e.preventDefault(); cv.setPointerCapture(e.pointerId); dibujando = true; ult = pos(e); marcar(ult);
+      ctx.beginPath(); ctx.arc(ult.x, ult.y, 1.2, 0, 7); ctx.fillStyle = ctx.strokeStyle; ctx.fill(); };
+    cv.onpointermove = (e) => { if (!dibujando) return; e.preventDefault(); const q = pos(e);
+      ctx.beginPath(); ctx.moveTo(ult.x, ult.y); ctx.lineTo(q.x, q.y); ctx.stroke(); ult = q; marcar(q); };
+    cv.onpointerup = cv.onpointercancel = () => { dibujando = false; };
+    const limpiar = () => { ctx.clearRect(0, 0, ancho, alto); caja = null; };
+    const fin = (v) => { $('firma').hidden = true; cv.onpointerdown = cv.onpointermove = cv.onpointerup = cv.onpointercancel = null; resolver(v); };
+    limpiar();
+    $('fBorrar').onclick = limpiar;
+    $('fCancelar').onclick = () => fin(null);
+    $('fGuardar').onclick = () => {
+      if (!caja || (caja.x1 - caja.x0 < 25 && caja.y1 - caja.y0 < 25)) { toast('Firme dentro del recuadro', 'error'); return; }
+      // recortar al trazo (con margen) y achicar para que pese poco
+      const m = 6, x0 = Math.max(0, caja.x0 - m), y0 = Math.max(0, caja.y0 - m);
+      const w = Math.min(ancho, caja.x1 + m) - x0, h = Math.min(alto, caja.y1 + m) - y0;
+      let url = '';
+      for (const max of [600, 450, 320]) {
+        const o = document.createElement('canvas');
+        o.width = Math.max(1, Math.round(Math.min(max, w * 1.5))); o.height = Math.max(1, Math.round(h * o.width / w));
+        o.getContext('2d').drawImage(cv, x0 * esc2, y0 * esc2, w * esc2, h * esc2, 0, 0, o.width, o.height);
+        url = o.toDataURL('image/png');
+        if (url.length < 45000) break;
+      }
+      fin(url);
+    };
+  });
+}
+
 // ------------------------------------------------------------------ cámara
 let camStream = null, camActiva = false;
 const FORMATOS = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'code_93', 'itf', 'codabar', 'qr_code', 'data_matrix'];
@@ -834,6 +946,8 @@ function eventos() {
   $('bGuardar').onclick = guardarLectura;
   $('bCancelar').onclick = cerrarTarjeta;
 
+  $('bRecargarActas').onclick = cargarActas;
+  $('bRecargarActa').onclick = () => acta && abrirActa(acta.id);
   $('lFiltro').oninput = pintarLecturas;
   $('bRespaldo').onclick = respaldoCSV;
 
