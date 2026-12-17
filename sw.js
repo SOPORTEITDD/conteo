@@ -1,6 +1,6 @@
-﻿// Guarda la app en el celular para que abra aunque no haya internet.
+// Guarda la app en el celular para que abra aunque no haya internet.
 // Al publicar una versiÃ³n nueva, cambie el nÃºmero de VERSION.
-const VERSION = 'conteo-v1.8';
+const VERSION = 'conteo-v1.9';
 const ARCHIVOS = ['./', 'index.html', 'app.js', 'estilo.css', 'manifest.webmanifest', 'icono-192.png', 'icono-512.png'];
 // 'no-cache' = siempre preguntar al servidor si hay versiÃ³n nueva (no usar la copia del navegador)
 const fresco = (url) => new Request(url, { cache: 'no-cache', credentials: 'same-origin' });

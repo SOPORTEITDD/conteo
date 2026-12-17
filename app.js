@@ -3,7 +3,7 @@
  */
 'use strict';
 
-const VERSION_APP = '1.6';
+const VERSION_APP = '1.7';
 const $ = (id) => document.getElementById(id);
 const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -62,6 +62,7 @@ function dialogo(titulo, html, botones, input) {
   return new Promise((res) => {
     $('dTit').textContent = titulo; $('dTxt').innerHTML = html;
     const inp = $('dInp'); inp.hidden = !input;
+    inp.type = input && input.clave ? 'password' : 'text';
     if (input) { inp.value = input.valor || ''; inp.placeholder = input.ph || ''; inp.inputMode = input.modo || 'text'; }
     const cont = $('dBtns'); cont.innerHTML = '';
     botones.forEach((b) => {
@@ -212,6 +213,7 @@ async function enviarFotos() {
 
 // ------------------------------------------------------------------ navegación
 function ir(id) {
+  if (id === 'pInv' && fijo()) { avisoFijo(); id = ubicActual ? 'pConteo' : 'pUbic'; }
   document.querySelectorAll('.pantalla').forEach((s) => (s.hidden = s.id !== id));
   $('menu').hidden = true;
   $('bUbic').hidden = !(inv && ubicActual) || ['pConfig', 'pInv', 'pActas', 'pActa'].includes(id);
@@ -239,7 +241,11 @@ function leerLinkConfig() {
     const b = m[1].replace(/-/g, '+').replace(/_/g, '/');
     const j = JSON.parse(decodeURIComponent(escape(atob(b))));
     if (j.u) cfg.url = j.u; if (j.k) cfg.clave = String(j.k);
-    if (j.i) cfg.inv = j.i;
+    if (j.i && j.i !== cfg.inv) {
+      // Fijo en otro inventario que sigue abierto: el link se guarda y se abre cuando ese se finalice.
+      if (cfg.inv && (LS.get(claveInv('inv'), null) || {}).cerrado !== true && cfg.url === (j.u || cfg.url)) cfg.invLink = j.i;
+      else { cfg.inv = j.i; delete cfg.invLink; }
+    }
     LS.set('cfg', cfg);
     history.replaceState(null, '', location.pathname + location.search);
     return true;
@@ -295,9 +301,28 @@ async function cargarInventarios() {
   } catch (e) { cont.innerHTML = ''; msg.textContent = '✘ ' + e.message; msg.className = 'msg error'; }
 }
 
+// ------------------------------------------------------------------ celular fijo en un inventario
+// Una vez abierto un inventario, el celular queda fijo en esa sucursal hasta que el auditor lo finalice
+// («Cerrar inventario en celulares» en el Excel). Entonces se libera y puede elegir otro.
+const fijo = () => !!(cfg.inv && inv && inv.id === cfg.inv && !inv.cerrado);
+
+function avisoFijo() {
+  toast(`🔒 Este celular está fijo en ${inv.sucursal} ${inv.fecha} hasta que se finalice ese inventario`, 'error', 4500);
+}
+
+/** El servidor dice que el inventario ya se cerró (o se borró): se libera el celular. */
+function inventarioTerminado(msg) {
+  if (!inv || inv.cerrado) return;
+  inv.cerrado = true; LS.set(claveInv('inv'), inv);
+  const sig = cfg.invLink; delete cfg.invLink; LS.set('cfg', cfg);
+  dialogo('Inventario finalizado', `El inventario <b>${esc(inv.sucursal)} ${esc(inv.fecha)}</b> ya se finalizó.<br><span class="mini">${esc(msg)}</span>`,
+    [{ t: 'Aceptar', v: 1, c: 'verde' }]).then(() => { if (sig) abrirInventario(sig); else ir('pInv'); });
+}
+
 let abriendo = false;
 async function abrirInventario(id) {
   if (abriendo) return;
+  if (fijo() && id !== cfg.inv) return avisoFijo();
   if (cfg.inv && cfg.inv !== id && pendientes() > 0) {
     if (!await confirmar('Hay lecturas sin enviar', `Este celular tiene <b>${pendientes()}</b> lecturas del inventario anterior sin enviar. Se guardan y se enviarán cuando vuelva a ese inventario. ¿Cambiar igual?`)) return;
   }
@@ -369,7 +394,7 @@ async function enviar() {
     guardarCola();
   } catch (e) {
     errorSync = e.message;
-    if (e.servidor && /cerrado|no existe/i.test(e.message)) toast('✘ ' + e.message, 'error', 5000);
+    if (e.servidor && /cerrado|no existe/i.test(e.message)) { toast('✘ ' + e.message, 'error', 5000); inventarioTerminado(e.message); }
   } finally { enviando = false; pintarSync(); }
   if (pendientes() - fotosPend > 0 && !errorSync) setTimeout(enviar, 300);
 }
@@ -394,6 +419,7 @@ async function estado(forzarCatalogo = false) {
     errorSync = ''; ultimoOk = Date.now();
   } catch (e) {
     errorSync = e.message;
+    if (e.servidor && /cerrado|no existe/i.test(e.message)) inventarioTerminado(e.message);
     if (forzarCatalogo && !cat.items.length) throw e;
   } finally { pintarSync(); pintarRonda(); refrescarPantalla(); }
 }
@@ -723,6 +749,29 @@ function anularTotal(a) {
   });
 }
 
+// ------------------------------------------------------------------ contraseña para corregir
+// El Excel genera una contraseña al subir el stock. El celular solo recibe su huella (SHA-256 de "id|contraseña"),
+// así la puede revisar sin internet. Después de escribirla bien, no se vuelve a pedir durante 3 minutos.
+let claveOkHasta = 0;
+async function huellaClave(txt) {
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(inv.id + '|' + txt));
+  return [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+async function pedirClave(que) {
+  if (!inv || !inv.pinh) return true;                 // inventario sin contraseña (subido con un Excel anterior)
+  if (Date.now() < claveOkHasta) return true;
+  for (let intento = 0; intento < 3; intento++) {
+    const r = await dialogo('🔒 Contraseña', `Para <b>${esc(que)}</b> se necesita la contraseña del encargado.` +
+      (intento ? '<br><span class="msg error">Contraseña incorrecta. Intente otra vez.</span>' : ''),
+      [{ t: 'Aceptar', v: true, c: 'verde' }, { t: 'Cancelar', v: false }], { ph: 'Contraseña', modo: 'numeric', clave: true });
+    if (!r.v) return false;
+    if (r.txt && await huellaClave(r.txt.trim()) === inv.pinh) { claveOkHasta = Date.now() + 3 * 60000; return true; }
+    pitido(false);
+  }
+  toast('✘ Contraseña incorrecta', 'error', 3000);
+  return false;
+}
+
 /** Registra una lectura nueva (usada al corregir). */
 function nuevaLectura(a, ubic, cant, com, fotos) {
   const via = mapa.get(claveCod(a.cod))?.via;
@@ -737,12 +786,24 @@ async function corregir(a) {
   const nf = (a.fotos || []).length;
   const infoFoto = a.tipo === 'AVERIA' ? `<br><span class="mini">${nf ? '📷 ' + nf + (nf === 1 ? ' foto' : ' fotos') : '⚠ Sin foto de evidencia'}</span>` : '';
   const v = await dialogo('Corregir', `<b>${esc(a.cod)}</b> ${esc(a.desc)}<br>En <b>${esc(ubicActual)}</b>: <b>${fmt(a.cant)}</b>${nombreTipo}${otros}${infoFoto}`,
-    [{ t: '✏ Cambiar cantidad', v: 'cant', c: 'verde' }, { t: '📍 Cambiar ubicación', v: 'ubic' }]
+    [{ t: '✏ Cambiar cantidad', v: 'cant', c: 'verde' }, { t: '📍 Cambiar ubicación', v: 'ubic' }, { t: '🔄 Cambiar producto', v: 'prod' }]
       .concat(a.tipo === 'AVERIA' ? [{ t: '📷 Agregar foto', v: 'foto' }] : [])
       .concat([{ t: '🗑 Borrar', v: 'del', c: 'rojo' }, { t: 'Cancelar', v: null }]));
   if (!v) return;
+  if (v !== 'foto' && !await pedirClave({ cant: 'cambiar la cantidad', ubic: 'cambiar la ubicación', prod: 'cambiar el producto', del: 'borrar' }[v])) return;
   const com = (cola.find((r) => a.uids.includes(r.uid) && r.com) || {}).com || '';
-  if (v === 'foto') {
+  if (v === 'prod') {
+    const r = await dialogo('Cambiar producto', `Se registró <b>${fmt(a.cant)}</b> como<br><b>${esc(a.cod)}</b> ${esc(a.desc)}.<br>Escriba el código correcto:`,
+      [{ t: 'Cambiar', v: true, c: 'verde' }, { t: 'Cancelar', v: false }], { ph: 'Código', modo: 'text' });
+    if (!r.v || !r.txt) return;
+    const p = mapa.get(claveCod(r.txt));
+    if (!p) return toast('✘ Ese código no está en la lista de SAP', 'error', 3500);
+    if (claveCod(p.cod) === claveCod(a.cod)) return;
+    if (!await confirmar('Cambiar producto', `Pasar <b>${fmt(a.cant)}</b> de<br>${esc(a.cod)} ${esc(a.desc)}<br>a <b>${esc(p.cod)}</b> ${esc(p.desc)}?`, 'Cambiar', 'No')) return;
+    anularTotal(a);
+    nuevaLectura(Object.assign({}, a, { cod: String(p.cod), desc: p.desc, ronda: enReconteo(p.cod) ? inv.ronda : 1 }), ubicActual, a.cant, com);
+    toast(`✔ Cambiado a ${p.cod}`, 'ok');
+  } else if (v === 'foto') {
     const img = await tomarFoto();
     if (!img) return;
     let fids;
@@ -827,6 +888,7 @@ function pintarLecturas() {
       const b = document.createElement('button'); b.type = 'button'; b.className = 'rojo'; b.textContent = 'Anular';
       b.onclick = async () => {
         if (!await confirmar('Anular lectura', `¿Anular <b>${fmt(r.cant)}</b> de ${esc(r.desc)} en ${esc(r.ubic)}?`, 'Anular', 'No')) return;
+        if (!await pedirClave('anular una lectura')) return;
         r.anulado = true; r.anulEnviado = false; guardarCola(); enviar(); pintarLecturas(); toast('Lectura anulada');
       };
       d.appendChild(b);
@@ -1050,6 +1112,8 @@ function eventos() {
   $('bMenu').onclick = () => {
     $('mInfo').innerHTML = inv ? `<b>${esc(inv.sucursal)}</b> · ${esc(inv.fecha)}<br>${esc(cfg.nombre)} · ${esc(cfg.disp)} · v${VERSION_APP}` : 'v' + VERSION_APP;
     $('optAuto').checked = !!cfg.auto; $('optLector').checked = !!cfg.lector;
+    $('mCambiarInv').hidden = fijo();
+    if (fijo()) $('mInfo').insertAdjacentHTML('beforeend', '<br>🔒 Fijo en esta sucursal hasta que se finalice el inventario');
     $('menu').hidden = false;
   };
   $('menu').onclick = (e) => { if (e.target.id === 'menu') $('menu').hidden = true; };
