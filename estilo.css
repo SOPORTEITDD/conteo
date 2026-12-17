@@ -139,3 +139,17 @@ details.caja .lista { margin-top: 8px; }
   background: #1a1a1a; color: #fff; padding: 12px 18px; border-radius: 12px; font-weight: 700; max-width: 92vw;
   box-shadow: 0 4px 16px rgba(0,0,0,.3); text-align: center; }
 .toast.ok { background: var(--verde); } .toast.error { background: var(--rojo); }
+
+/* fotos de averías */
+.zfotos { border: 2px dashed var(--rojo); border-radius: 12px; padding: 10px; margin-top: 10px; background: #fff5f5; }
+.zfotos .ztit { font-size: 15px; color: var(--rojo); margin-bottom: 8px; }
+.zfotos.ok { border-style: solid; border-color: var(--verde); background: #eefaf2; }
+.zfotos.ok .ztit { color: var(--verde); }
+.zfotos button.grande { width: 100%; background: var(--rojo); }
+.zfotos.ok button.grande { background: #fff; color: var(--azul); border: 1.5px solid var(--borde); }
+.fotosprev { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 8px; }
+.fotosprev:empty { display: none; }
+.fotosprev .ft { position: relative; }
+.fotosprev img { width: 86px; height: 86px; object-fit: cover; border-radius: 10px; border: 1.5px solid var(--borde); display: block; }
+.fotosprev .ft button { position: absolute; top: -8px; right: -8px; min-height: 0; width: 30px; height: 30px; padding: 0;
+  border-radius: 50%; background: var(--rojo); font-size: 15px; line-height: 30px; }

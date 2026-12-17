@@ -123,6 +123,12 @@
         <input id="tCant" type="text" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="0"></label>
       <label id="lCom" hidden>Comentario
         <input id="tCom" placeholder="Ej.: empaque roto, mojado…"></label>
+      <div id="zFotos" class="zfotos" hidden>
+        <div class="ztit">📷 Foto del producto dañado <b>(obligatoria)</b></div>
+        <div id="fotosPrev" class="fotosprev"></div>
+        <button id="bFoto" class="grande" type="button">📷 TOMAR FOTO</button>
+      </div>
+      <input id="iFoto" type="file" accept="image/*" capture="environment" hidden>
       <div class="fila">
         <button id="bCancelar" class="secundario" type="button">Cancelar</button>
         <button id="bGuardar" class="grande verde" type="button">GUARDAR</button>

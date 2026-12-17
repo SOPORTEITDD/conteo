@@ -3,7 +3,7 @@
  */
 'use strict';
 
-const VERSION_APP = '1.5';
+const VERSION_APP = '1.6';
 const $ = (id) => document.getElementById(id);
 const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -30,6 +30,8 @@ let ultimoOk = 0, enviando = false, errorSync = '';
 let prod = null;           // producto en la tarjeta
 let tipo = 'CONTEO';
 let editandoUbic = false;
+let fotosTarjeta = [];     // fotos de la avería que se está registrando: [{fid, img}]
+let fotosPend = 0, enviandoFotos = false;
 
 // ------------------------------------------------------------------ utilidades
 const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim();
@@ -103,6 +105,109 @@ async function api1(accion, datos, tiempo) {
     if (e instanceof TypeError) throw new Error('Sin conexión con el servidor');
     throw e;
   } finally { clearTimeout(h); }
+}
+
+// ------------------------------------------------------------------ fotos de averías
+// Las fotos no caben en localStorage: se guardan en IndexedDB hasta que el servidor las recibe.
+const FDB = {
+  abrir() {
+    return this.db || (this.db = new Promise((res, rej) => {
+      const r = indexedDB.open('conteo-fotos', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('fotos', { keyPath: 'fid' });
+      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    }));
+  },
+  async op(modo, fn) {
+    const db = await this.abrir();
+    return new Promise((res, rej) => {
+      const t = db.transaction('fotos', modo); let out; const q = fn(t.objectStore('fotos'));
+      if (q) q.onsuccess = () => (out = q.result);
+      t.oncomplete = () => res(out); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error || new Error('No se pudo guardar la foto'));
+    });
+  },
+  poner(f) { return this.op('readwrite', (s) => s.put(f)); },
+  quitar(fid) { return this.op('readwrite', (s) => s.delete(fid)); },
+  todas() { return this.op('readonly', (s) => s.getAll()); },
+};
+
+/** Abre la cámara del celular y devuelve la foto reducida (JPEG en dataURL), o null si se canceló. */
+function tomarFoto() {
+  return new Promise((res) => {
+    const i = $('iFoto'); i.value = '';
+    i.onchange = async () => {
+      const f = i.files && i.files[0];
+      if (!f) return res(null);
+      try { res(await reducirFoto(f)); } catch (e) { toast('No se pudo leer la foto', 'error'); res(null); }
+    };
+    i.oncancel = () => res(null);
+    i.click();
+  });
+}
+
+async function reducirFoto(file) {
+  let img;
+  try { img = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
+  catch (e) {
+    img = await new Promise((ok, mal) => { const im = new Image(); im.onload = () => ok(im); im.onerror = mal; im.src = URL.createObjectURL(file); });
+  }
+  const k = Math.min(1, 1280 / Math.max(img.width, img.height));
+  const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  let q = 0.72, url = c.toDataURL('image/jpeg', q);
+  while (url.length > 350000 && q > 0.3) { q -= 0.12; url = c.toDataURL('image/jpeg', q); }
+  return url;
+}
+
+function pintarFotosTarjeta() {
+  const c = $('fotosPrev'); c.innerHTML = '';
+  fotosTarjeta.forEach((f, i) => {
+    const d = document.createElement('div'); d.className = 'ft';
+    d.innerHTML = `<img src="${f.img}" alt="Foto ${i + 1}">`;
+    const b = document.createElement('button'); b.type = 'button'; b.textContent = '✕'; b.setAttribute('aria-label', 'Quitar foto');
+    b.onclick = () => { fotosTarjeta.splice(i, 1); pintarFotosTarjeta(); };
+    d.appendChild(b); c.appendChild(d);
+  });
+  $('zFotos').classList.toggle('ok', fotosTarjeta.length > 0);
+  $('bFoto').textContent = fotosTarjeta.length ? '📷 Agregar otra foto' : '📷 TOMAR FOTO';
+}
+
+async function fotoTarjeta() {
+  if (fotosTarjeta.length >= 3) return toast('Máximo 3 fotos por registro', 'error');
+  const img = await tomarFoto();
+  if (!img || !prod) return;
+  fotosTarjeta.push({ fid: 'F' + uid(), img });
+  pintarFotosTarjeta();
+}
+
+/** Guarda las fotos en el celular (para enviarlas después) y devuelve sus ID. */
+async function guardarFotos(lista, cod, ubic) {
+  for (const f of lista) await FDB.poner({ fid: f.fid, inv: cfg.inv, cod, ubic, contador: cfg.nombre, fh: ahora(), img: f.img });
+  fotosPend += lista.length;
+  return lista.map((f) => f.fid);
+}
+
+async function contarFotos() {
+  try { fotosPend = (await FDB.todas()).length; } catch (e) { fotosPend = 0; }
+  pintarSync();
+}
+
+async function enviarFotos() {
+  if (enviandoFotos || !cfg.url) return;
+  enviandoFotos = true; pintarSync();
+  try {
+    const l = await FDB.todas();
+    for (const f of l) {
+      try {
+        await api1('foto', { inv: f.inv, fid: f.fid, img: f.img, cod: f.cod, ubic: f.ubic, contador: f.contador, fh: f.fh }, 90000);
+      } catch (e) {
+        if (e.servidor && /no existe/i.test(e.message)) { await FDB.quitar(f.fid); continue; }   // inventario borrado: se descarta
+        throw e;
+      }
+      await FDB.quitar(f.fid);
+      fotosPend = Math.max(0, fotosPend - 1); pintarSync();
+    }
+  } catch (e) { errorSync = e.message; }
+  finally { enviandoFotos = false; await contarFotos(); }
 }
 
 // ------------------------------------------------------------------ navegación
@@ -239,9 +344,10 @@ function armarMapa() {
 }
 
 // ------------------------------------------------------------------ sincronización
-const pendientes = () => cola.filter((r) => (r.anulado ? !r.anulEnviado : !r.enviado)).length + ops.length + anulExt.filter((a) => !a.enviado).length;
+const pendientes = () => cola.filter((r) => (r.anulado ? !r.anulEnviado : !r.enviado)).length + ops.length + anulExt.filter((a) => !a.enviado).length + fotosPend;
 
 async function enviar() {
+  if (fotosPend) enviarFotos();
   if (enviando || !cfg.inv || !cfg.url) return;
   const lote = [];
   for (const r of cola) {
@@ -265,7 +371,7 @@ async function enviar() {
     errorSync = e.message;
     if (e.servidor && /cerrado|no existe/i.test(e.message)) toast('✘ ' + e.message, 'error', 5000);
   } finally { enviando = false; pintarSync(); }
-  if (pendientes() > 0 && !errorSync) setTimeout(enviar, 300);
+  if (pendientes() - fotosPend > 0 && !errorSync) setTimeout(enviar, 300);
 }
 
 async function estado(forzarCatalogo = false) {
@@ -305,7 +411,7 @@ function aplicarOpsLocales(lista) {
 function pintarSync() {
   const p = pendientes(), punto = $('pSync'), t = $('tSync');
   if (!cfg.inv) { punto.className = 'punto'; t.textContent = ''; return; }
-  if (enviando) { punto.className = 'punto pend'; t.textContent = 'enviando…'; }
+  if (enviando || enviandoFotos) { punto.className = 'punto pend'; t.textContent = enviandoFotos && !enviando ? `enviando fotos (${fotosPend})…` : 'enviando…'; }
   else if (errorSync) { punto.className = 'punto error'; t.textContent = p ? p + ' sin enviar' : 'sin conexión'; }
   else if (p) { punto.className = 'punto pend'; t.textContent = p + ' por enviar'; }
   else { punto.className = 'punto ok'; t.textContent = 'al día'; }
@@ -518,6 +624,7 @@ function mostrarProducto(cod, desc, extra = {}) {
     rec.hidden = false;
     rec.textContent = enReconteo(prod.cod) ? `🔁 En reconteo: cuéntelo de nuevo en todas sus ubicaciones.` : 'Este producto no está en la lista de reconteo: se suma al primer conteo.';
   } else rec.hidden = true;
+  fotosTarjeta = []; pintarFotosTarjeta();
   ponerTipo('CONTEO');
   $('tCant').value = ''; $('tCom').value = '';
   $('tarjeta').hidden = false; $('zonaLeer').hidden = true;
@@ -528,10 +635,11 @@ function ponerTipo(t) {
   tipo = t;
   document.querySelectorAll('.tipos button').forEach((b) => b.classList.toggle('activo', b.dataset.tipo === t));
   $('lCom').hidden = t === 'CONTEO';
+  $('zFotos').hidden = t !== 'AVERIA';
 }
 
 function cerrarTarjeta() {
-  prod = null; volverRec = false; $('tarjeta').hidden = true; $('zonaLeer').hidden = false;
+  prod = null; volverRec = false; fotosTarjeta = []; $('tarjeta').hidden = true; $('zonaLeer').hidden = false;
   if (cfg.lector) setTimeout(() => $('qBuscar').focus(), 50);
 }
 
@@ -542,10 +650,22 @@ async function guardarLectura() {
   if (s === '' || !isFinite(n) || n < 0) { toast('Escriba una cantidad válida', 'error'); $('tCant').focus(); return; }
   if (n === 0 && !await confirmar('Cantidad cero', '¿Registrar <b>0</b> (buscado y no hay)?')) return;
   if (n > 100000 && !await confirmar('Cantidad muy grande', `¿Seguro que son <b>${fmt(n)}</b>?`)) return;
+  let fotos = [];
+  if (tipo === 'AVERIA') {
+    if (!fotosTarjeta.length) {
+      pitido(false);
+      const v = await dialogo('Falta la foto', 'Para registrar una <b>avería</b> hay que tomar una foto del producto dañado como evidencia.',
+        [{ t: '📷 Tomar foto', v: true, c: 'verde' }, { t: 'Cancelar', v: false }]);
+      if (v) await fotoTarjeta();
+      return;                                   // con la foto ya puesta, se toca GUARDAR otra vez
+    }
+    try { fotos = await guardarFotos(fotosTarjeta, prod.cod, ubicActual); }
+    catch (e) { toast('✘ No se pudo guardar la foto en el celular: ' + (e.message || e), 'error', 5000); return; }
+  }
   const r = {
     uid: uid(), fh: ahora(), contador: cfg.nombre, disp: cfg.disp, ubic: ubicActual, cod: prod.cod, desc: prod.desc,
     cant: n, tipo, com: tipo === 'CONTEO' ? '' : $('tCom').value.trim(), ronda: enReconteo(prod.cod) ? inv.ronda : 1,
-    nuevo: prod.nuevo, barra: prod.barra, enviado: false,
+    nuevo: prod.nuevo, barra: prod.barra, enviado: false, fotos,
   };
   cola.push(r); guardarCola();
   if (prod.nuevo) armarMapa();
@@ -572,12 +692,12 @@ function totalesAqui() {
   const enServidor = new Set();
   const anul = new Set(cola.filter((r) => r.anulado).map((r) => r.uid).concat(anulExt.map((a) => a.uid)));
   const local = new Map(cola.map((r) => [r.uid, r]));
-  aquiServidor.forEach(([cod, t, cant, quien, ronda, uids, desc]) => {
+  aquiServidor.forEach(([cod, t, cant, quien, ronda, uids, desc, fotos]) => {
     uids = uids || [];
     uids.forEach((u) => enServidor.add(u));
     const k = cod + '|' + t + '|' + ronda;
     const vivos = uids.filter((u) => !anul.has(u));
-    const a = { cod, tipo: t, cant: Number(cant), quien, ronda, desc, uids: vivos, ts: Math.max(0, ...vivos.map(tsDe)) };
+    const a = { cod, tipo: t, cant: Number(cant), quien, ronda, desc, uids: vivos, ts: Math.max(0, ...vivos.map(tsDe)), fotos: (fotos || []).slice() };
     if (uids.length && !vivos.length) { a.cant = 0; a.quien = ''; a.restado = true; }   // corregido/borrado: el servidor aún no lo sabe
     else uids.forEach((u) => { const r = local.get(u); if (r && r.anulado) { a.cant -= r.cant; a.restado = true; } });
     m.set(k, a);
@@ -585,8 +705,9 @@ function totalesAqui() {
   cola.forEach((r) => {
     if (r.ubic !== ubicActual || r.anulado || enServidor.has(r.uid)) return;
     const k = r.cod + '|' + r.tipo + '|' + r.ronda;
-    if (!m.has(k)) m.set(k, { cod: r.cod, tipo: r.tipo, cant: 0, quien: '', ronda: r.ronda, desc: r.desc, uids: [], ts: 0 });
+    if (!m.has(k)) m.set(k, { cod: r.cod, tipo: r.tipo, cant: 0, quien: '', ronda: r.ronda, desc: r.desc, uids: [], ts: 0, fotos: [] });
     const a = m.get(k); a.cant += r.cant; a.uids.push(r.uid); a.ts = Math.max(a.ts, tsDe(r.uid));
+    (r.fotos || []).forEach((f) => { if (!a.fotos.includes(f)) a.fotos.push(f); });
     if (!a.quien.includes(cfg.nombre)) a.quien = a.quien ? a.quien + ', ' + cfg.nombre : cfg.nombre;
   });
   return [...m.values()].filter((a) => a.uids.length && !(a.restado && Math.abs(a.cant) < 1e-9));
@@ -603,20 +724,33 @@ function anularTotal(a) {
 }
 
 /** Registra una lectura nueva (usada al corregir). */
-function nuevaLectura(a, ubic, cant, com) {
+function nuevaLectura(a, ubic, cant, com, fotos) {
   const via = mapa.get(claveCod(a.cod))?.via;
   cola.push({ uid: uid(), fh: ahora(), contador: cfg.nombre, disp: cfg.disp, ubic, cod: a.cod, desc: a.desc,
-    cant, tipo: a.tipo, com: a.tipo === 'CONTEO' ? '' : com, ronda: a.ronda, nuevo: via === 'nuevo', barra: '', enviado: false });
+    cant, tipo: a.tipo, com: a.tipo === 'CONTEO' ? '' : com, ronda: a.ronda, nuevo: via === 'nuevo', barra: '', enviado: false,
+    fotos: a.tipo === 'AVERIA' ? (fotos || a.fotos || []).slice() : [] });
 }
 
 async function corregir(a) {
   const nombreTipo = a.tipo === 'CONTEO' ? '' : ` (${a.tipo.toLowerCase()})`;
   const otros = a.quien && a.quien.split(', ').some((q) => q !== cfg.nombre) ? `<br><span class="mini">Contado por: ${esc(a.quien)}</span>` : '';
-  const v = await dialogo('Corregir', `<b>${esc(a.cod)}</b> ${esc(a.desc)}<br>En <b>${esc(ubicActual)}</b>: <b>${fmt(a.cant)}</b>${nombreTipo}${otros}`,
-    [{ t: '✏ Cambiar cantidad', v: 'cant', c: 'verde' }, { t: '📍 Cambiar ubicación', v: 'ubic' }, { t: '🗑 Borrar', v: 'del', c: 'rojo' }, { t: 'Cancelar', v: null }]);
+  const nf = (a.fotos || []).length;
+  const infoFoto = a.tipo === 'AVERIA' ? `<br><span class="mini">${nf ? '📷 ' + nf + (nf === 1 ? ' foto' : ' fotos') : '⚠ Sin foto de evidencia'}</span>` : '';
+  const v = await dialogo('Corregir', `<b>${esc(a.cod)}</b> ${esc(a.desc)}<br>En <b>${esc(ubicActual)}</b>: <b>${fmt(a.cant)}</b>${nombreTipo}${otros}${infoFoto}`,
+    [{ t: '✏ Cambiar cantidad', v: 'cant', c: 'verde' }, { t: '📍 Cambiar ubicación', v: 'ubic' }]
+      .concat(a.tipo === 'AVERIA' ? [{ t: '📷 Agregar foto', v: 'foto' }] : [])
+      .concat([{ t: '🗑 Borrar', v: 'del', c: 'rojo' }, { t: 'Cancelar', v: null }]));
   if (!v) return;
   const com = (cola.find((r) => a.uids.includes(r.uid) && r.com) || {}).com || '';
-  if (v === 'cant') {
+  if (v === 'foto') {
+    const img = await tomarFoto();
+    if (!img) return;
+    let fids;
+    try { fids = await guardarFotos([{ fid: 'F' + uid(), img }], a.cod, ubicActual); }
+    catch (e) { return toast('✘ No se pudo guardar la foto en el celular', 'error', 5000); }
+    anularTotal(a); nuevaLectura(a, ubicActual, a.cant, com, (a.fotos || []).concat(fids));
+    toast('✔ Foto agregada', 'ok');
+  } else if (v === 'cant') {
     const r = await dialogo('Cantidad correcta', `<b>${esc(a.desc)}</b> en ${esc(ubicActual)}.<br>Escriba la cantidad TOTAL correcta (reemplaza a ${fmt(a.cant)}):`,
       [{ t: 'Guardar', v: true, c: 'verde' }, { t: 'Cancelar', v: false }], { valor: String(a.cant), modo: 'decimal' });
     if (!r.v) return;
@@ -668,7 +802,8 @@ function pintarConteo() {
   else c.insertAdjacentHTML('beforeend', '<p class="nota">Toque un producto para corregir la cantidad, cambiarlo de ubicación o borrarlo.</p>');
   lista.forEach((a) => {
     const d = document.createElement('div'); d.className = 'item tocable'; d.onclick = () => corregir(a);
-    const etq = a.tipo === 'AVERIA' ? '<span class="etq rojo">AVERÍA</span> ' : a.tipo === 'MUESTRA' ? '<span class="etq nar">MUESTRA</span> ' : '';
+    const etq = a.tipo === 'AVERIA' ? '<span class="etq rojo">AVERÍA</span> ' + (a.fotos.length ? `<span class="etq">📷 ${a.fotos.length}</span> ` : '<span class="etq rojo">SIN FOTO</span> ')
+      : a.tipo === 'MUESTRA' ? '<span class="etq nar">MUESTRA</span> ' : '';
     const noSap = mapa.get(claveCod(a.cod))?.via === 'sap' || mapa.get(claveCod(a.cod))?.via === 'vinculo' ? '' : ' <span class="etq rojo">NO SAP</span>';
     d.innerHTML = `<div class="crece"><span class="codigo">${esc(a.cod)}</span>${etq}${a.ronda > 1 ? '<span class="etq verde">R' + a.ronda + '</span> ' : ''}${noSap}<span class="desc">${esc(a.desc)}</span><div class="mini">${esc(a.quien)}</div></div><div class="cant">${fmt(a.cant)}</div>`;
     c.appendChild(d);
@@ -686,7 +821,7 @@ function pintarLecturas() {
   l.slice(0, 400).forEach((r) => {
     const d = document.createElement('div'); d.className = 'item' + (r.anulado ? ' anulado' : '');
     const est = r.anulado ? 'anulada' : r.enviado ? '✔ enviada' : '⏳ por enviar';
-    const etq = r.tipo === 'AVERIA' ? '<span class="etq rojo">AVERÍA</span> ' : r.tipo === 'MUESTRA' ? '<span class="etq nar">MUESTRA</span> ' : '';
+    const etq = r.tipo === 'AVERIA' ? '<span class="etq rojo">AVERÍA</span> ' + ((r.fotos || []).length ? `<span class="etq">📷 ${r.fotos.length}</span> ` : '') : r.tipo === 'MUESTRA' ? '<span class="etq nar">MUESTRA</span> ' : '';
     d.innerHTML = `<div class="crece"><span class="codigo">${esc(r.cod)}</span><span class="etq">${esc(r.ubic)}</span> ${etq}<span class="desc">${esc(r.desc)}</span><div class="mini">${esc(r.fh.slice(11, 16))} · ${est}${r.com ? ' · ' + esc(r.com) : ''}</div></div><div class="cant">${fmt(r.cant)}</div>`;
     if (!r.anulado) {
       const b = document.createElement('button'); b.type = 'button'; b.className = 'rojo'; b.textContent = 'Anular';
@@ -974,6 +1109,7 @@ function eventos() {
   $('tCant').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); guardarLectura(); } };
   $('bGuardar').onclick = guardarLectura;
   $('bCancelar').onclick = cerrarTarjeta;
+  $('bFoto').onclick = fotoTarjeta;
 
   $('bRecargarActas').onclick = cargarActas;
   $('bRecargarActa').onclick = () => acta && abrirActa(acta.id);
@@ -993,6 +1129,7 @@ function iniciar() {
   const deLink = leerLinkConfig();
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
   pintarSync();
+  contarFotos().then(() => { if (fotosPend) enviarFotos(); });
   if (!cfg.url || !cfg.nombre) { ir('pConfig'); if (deLink) { $('cMsg').textContent = 'Servidor configurado. Escriba su nombre y toque CONECTAR.'; $('cMsg').className = 'msg ok'; } return; }
   if (!cfg.inv) return ir('pInv');
   cargarLocal();
