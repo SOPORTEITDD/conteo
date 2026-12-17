@@ -3,7 +3,7 @@
  */
 'use strict';
 
-const VERSION_APP = '1.4';
+const VERSION_APP = '1.5';
 const $ = (id) => document.getElementById(id);
 const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -375,6 +375,7 @@ function elegirUbic(u) {
   $('uBuscar').value = ''; aquiServidor = [];
   toast('📍 Ubicación ' + u, 'ok', 1500);
   ir('pConteo');
+  if (recPendiente) { const c = recPendiente; recPendiente = null; mostrarProducto(c, descDe(c)); volverRec = true; }
 }
 
 function agregarUbics(nombres) {
@@ -530,7 +531,7 @@ function ponerTipo(t) {
 }
 
 function cerrarTarjeta() {
-  prod = null; $('tarjeta').hidden = true; $('zonaLeer').hidden = false;
+  prod = null; volverRec = false; $('tarjeta').hidden = true; $('zonaLeer').hidden = false;
   if (cfg.lector) setTimeout(() => $('qBuscar').focus(), 50);
 }
 
@@ -550,8 +551,10 @@ async function guardarLectura() {
   if (prod.nuevo) armarMapa();
   pitido(true);
   toast(`✔ ${fmt(n)} — ${prod.desc.slice(0, 40)}`, 'ok');
+  const deLista = volverRec;
   cerrarTarjeta(); pintarConteo(); pintarRonda();
   enviar();
+  if (deLista) { ir('pRec'); return; }          // vino de la lista de reconteo: volver a ella
   if (cfg.auto && !cfg.lector) setTimeout(() => abrirCamara(leerCodigo), 400);
 }
 
@@ -709,14 +712,40 @@ function respaldoCSV() {
 }
 
 // ------------------------------------------------------------------ 6. reconteo
+let recPendiente = null;          // producto de la lista de reconteo que espera a que se elija ubicación
+let volverRec = false;            // al guardar, volver a la lista de reconteo
+
 function pintarReconteo() {
   const c = $('listaRec'); c.innerHTML = '';
   reconteo.forEach((cod) => {
-    const hecho = recontados.has(cod) || cola.some((r) => !r.anulado && r.cod === cod && inv && r.ronda >= inv.ronda);
-    const d = document.createElement('div'); d.className = 'item' + (hecho ? ' ok' : '');
-    d.innerHTML = `<div class="crece"><b>${esc(cod)}</b> ${esc(descDe(cod))}</div><div>${hecho ? '✔' : 'pendiente'}</div>`;
+    // lo recontado en ESTE celular (de otros celulares solo se sabe que ya se recontó)
+    const mias = cola.filter((r) => !r.anulado && r.cod === cod && inv && r.ronda >= inv.ronda);
+    const hecho = recontados.has(cod) || mias.length > 0;
+    const porUbic = {};
+    mias.forEach((r) => { const k = r.tipo === 'CONTEO' ? r.ubic : r.tipo.toLowerCase(); porUbic[k] = (porUbic[k] || 0) + Number(r.cant); });
+    const detalle = Object.keys(porUbic).map((k) => `${esc(k)}: <b>${fmt(porUbic[k])}</b>`).join(' · ');
+    const d = document.createElement('button'); d.type = 'button';
+    d.className = 'item tocable' + (hecho ? ' ok' : '');
+    d.innerHTML = `<div class="crece"><span class="codigo">${esc(cod)}</span><div class="desc">${esc(descDe(cod))}</div>` +
+      (detalle ? `<div class="mini">Recontado aquí: ${detalle}</div>` : '') + `</div>` +
+      `<div>${hecho ? '✔' : 'pendiente'}<div class="mini">Toque para contar</div></div>`;
+    d.onclick = () => recontarDeLista(cod);
     c.appendChild(d);
   });
+}
+
+/** Tocar un producto de la lista de reconteo: se cuenta en la ubicación actual (o se elige una) y se escribe la cantidad. */
+async function recontarDeLista(cod) {
+  if (ubicActual) {
+    const v = await dialogo('Reconteo', `<span class="codigo">${esc(cod)}</span> ${esc(descDe(cod))}<br><br>` +
+      `¿En qué ubicación lo está contando?`,
+      [{ t: `📍 En ${ubicActual}`, v: 'aqui', c: 'verde' }, { t: '📍 Otra ubicación', v: 'otra' }, { t: 'Cancelar', v: null }]);
+    if (v === 'aqui') { ir('pConteo'); mostrarProducto(cod, descDe(cod)); volverRec = true; return; }
+    if (v !== 'otra') return;
+  }
+  recPendiente = cod;
+  toast('Elija la ubicación donde está el producto', 'ok', 2500);
+  ir('pUbic');
 }
 
 // ------------------------------------------------------------------ 7. acta de finalización: firmas
