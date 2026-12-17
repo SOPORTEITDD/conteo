@@ -3,7 +3,7 @@
  */
 'use strict';
 
-const VERSION_APP = '1.7';
+const VERSION_APP = '1.8';
 const $ = (id) => document.getElementById(id);
 const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -914,10 +914,20 @@ let volverRec = false;            // al guardar, volver a la lista de reconteo
 
 function pintarReconteo() {
   const c = $('listaRec'); c.innerHTML = '';
-  reconteo.forEach((cod) => {
-    // lo recontado en ESTE celular (de otros celulares solo se sabe que ya se recontó)
-    const mias = cola.filter((r) => !r.anulado && r.cod === cod && inv && r.ronda >= inv.ronda);
-    const hecho = recontados.has(cod) || mias.length > 0;
+  // lo recontado en ESTE celular (de otros celulares solo se sabe que ya se recontó)
+  const miasDe = (cod) => cola.filter((r) => !r.anulado && r.cod === cod && inv && r.ronda >= inv.ronda);
+  const lista = reconteo.map((cod) => { const mias = miasDe(cod); return { cod, mias, hecho: recontados.has(cod) || mias.length > 0 }; });
+  const faltan = lista.filter((x) => !x.hecho), listos = lista.filter((x) => x.hecho);
+  // los que faltan, arriba; los ya recontados, abajo
+  [[faltan, `⏳ Faltan ${faltan.length}`], [listos, `✔ Ya recontados ${listos.length}`]].forEach(([grupo, titulo]) => {
+    if (!grupo.length) return;
+    c.insertAdjacentHTML('beforeend', `<h3>${titulo}</h3>`);
+    grupo.forEach(({ cod, mias, hecho }) => pintarItemRec(c, cod, mias, hecho));
+  });
+}
+
+function pintarItemRec(c, cod, mias, hecho) {
+  {
     const porUbic = {};
     mias.forEach((r) => { const k = r.tipo === 'CONTEO' ? r.ubic : r.tipo.toLowerCase(); porUbic[k] = (porUbic[k] || 0) + Number(r.cant); });
     const detalle = Object.keys(porUbic).map((k) => `${esc(k)}: <b>${fmt(porUbic[k])}</b>`).join(' · ');
@@ -928,7 +938,7 @@ function pintarReconteo() {
       `<div>${hecho ? '✔' : 'pendiente'}<div class="mini">Toque para contar</div></div>`;
     d.onclick = () => recontarDeLista(cod);
     c.appendChild(d);
-  });
+  }
 }
 
 /** Tocar un producto de la lista de reconteo: se cuenta en la ubicación actual (o se elige una) y se escribe la cantidad. */
